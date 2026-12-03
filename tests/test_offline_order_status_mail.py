@@ -1,7 +1,7 @@
 from concurrent.futures import ProcessPoolExecutor
 import multiprocessing
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -10,7 +10,7 @@ import unittest
 from governance.connector_framework import sha256_payload
 from governance.mail_draft_review import MailAttachment
 from governance.offline_order_status_mail import (
-    OfflineOrderStatusMail, OrderObservation, OrderStatus, Request,
+    OfflineOrderStatusMail, OrderObservation, OrderStatus, PreparedMail, Request,
     Scope, Simulation, SimulationGrant, SourceGrant,
 )
 from governance.product_dry_run import DryRunGrant
@@ -126,6 +126,165 @@ class OfflineOrderStatusMailTests(unittest.TestCase):
         result = self.dispatch(candidate=replace(self.candidate, draft=draft))
         self.assertEqual(result.reason, "REVIEWED_ACTION_CHANGED")
         self.assertEqual(self.rows(), [])
+
+    def test_noncanonical_candidate_leaves_no_attempt(self):
+        class HostileCandidate:
+            def __eq__(self, other):
+                raise AssertionError("candidate equality was invoked")
+
+            def __ne__(self, other):
+                raise AssertionError("candidate equality was invoked")
+
+            binding = "forged-binding"
+            draft = replace(self.candidate.draft, to=("forged@example.invalid",), body=b"forged body")
+
+        class ForgedEqualCandidate(HostileCandidate):
+            def __eq__(self, other):
+                return True
+
+            def __ne__(self, other):
+                return False
+
+        changed_recipient = replace(
+            self.candidate, draft=replace(self.candidate.draft, to=("other@example.invalid",)),
+        )
+        changed_body = replace(
+            self.candidate, draft=replace(self.candidate.draft, body=b"Order order-1: shipped. Extra.\n"),
+        )
+        for label, candidate in (
+            ("invalid-type", HostileCandidate()),
+            ("forged-equality", ForgedEqualCandidate()),
+            ("changed-recipient", changed_recipient),
+            ("changed-body", changed_body),
+        ):
+            with self.subTest(label=label):
+                result = self.dispatch(candidate=candidate)
+                self.assertEqual((result.decision, result.reason, result.attempted, result.prepared),
+                                 ("DENY", "REVIEWED_ACTION_CHANGED", False, None))
+                self.assertIsNot(result.prepared, candidate)
+                self.assertEqual(self.rows(), [])
+                self.assertNotIn("forged", str(self.rows()))
+
+        accepted = self.dispatch()
+        self.assertEqual((accepted.decision, accepted.attempted, accepted.accepted, accepted.confirmed),
+                         ("SIMULATED", True, "CONFIRMED", "CONFIRMED"))
+        self.assertIs(type(accepted.prepared), PreparedMail)
+        self.assertIsNot(accepted.prepared, self.candidate)
+        self.assertEqual(accepted.prepared, self.candidate)
+        self.assertEqual(accepted.prepared.draft.to, ("client@example.invalid",))
+        self.assertEqual(accepted.prepared.draft.body, b"Order order-1: shipped.\n")
+        self.assertEqual(self.sql("SELECT action_binding FROM simulated_order_mail"),
+                         [(self.candidate.binding,)])
+        self.assertEqual(len(self.rows()), 1)
+        self.assertNotIn("forged", str(self.rows()))
+
+    def test_exact_prepared_mail_rejects_invalid_nested_type(self):
+        class HostileBody:
+            def __eq__(self, other):
+                raise AssertionError("nested equality was invoked")
+
+            def __ne__(self, other):
+                raise AssertionError("nested equality was invoked")
+
+            def __hash__(self):
+                raise AssertionError("nested hash was invoked")
+
+            def isoformat(self):
+                raise AssertionError("nested conversion was invoked")
+
+        candidate = replace(self.candidate, draft=replace(self.candidate.draft, body=HostileBody()))
+        self.assertIs(type(candidate), PreparedMail)
+        result = self.dispatch(candidate=candidate)
+        self.assertEqual((result.decision, result.reason, result.attempted, result.prepared),
+                         ("DENY", "REVIEWED_ACTION_CHANGED", False, None))
+        self.assertIsNot(result.prepared, candidate)
+        self.assertEqual(self.rows(), [])
+
+    def test_caller_timezone_is_rejected_without_attempt(self):
+        class HostileZone(tzinfo):
+            def __init__(self):
+                self.calls = []
+
+            def utcoffset(self, dt):
+                self.calls.append("utcoffset")
+                return timedelta(0)
+
+            def dst(self, dt):
+                self.calls.append("dst")
+                return timedelta(0)
+
+            def tzname(self, dt):
+                self.calls.append("tzname")
+                return "HOSTILE"
+
+            def fromutc(self, dt):
+                self.calls.append("fromutc")
+                return dt
+
+        zone = HostileZone()
+        stamped = datetime(2026, 12, 2, 20, tzinfo=zone)
+        calls_before_dispatch = list(zone.calls)
+        candidate = replace(
+            self.candidate,
+            observation=replace(self.observation, observed_at=stamped),
+        )
+        self.assertIs(type(candidate), PreparedMail)
+        self.assertEqual(zone.calls, calls_before_dispatch)
+        result = self.dispatch(candidate=candidate)
+        self.assertEqual(zone.calls, calls_before_dispatch)
+        self.assertEqual((result.decision, result.reason, result.attempted, result.prepared),
+                         ("DENY", "REVIEWED_ACTION_CHANGED", False, None))
+        self.assertEqual(self.rows(), [])
+
+    def test_unsupported_observation_timezone_fails_closed(self):
+        class HostileZone(tzinfo):
+            def __init__(self):
+                self.calls = []
+
+            def utcoffset(self, dt):
+                self.calls.append("utcoffset")
+                return timedelta(0)
+
+            def dst(self, dt):
+                self.calls.append("dst")
+                return timedelta(0)
+
+            def tzname(self, dt):
+                self.calls.append("tzname")
+                return "HOSTILE"
+
+            def fromutc(self, dt):
+                self.calls.append("fromutc")
+                return dt
+
+        zone = HostileZone()
+        stamped = datetime(2026, 12, 2, 20, tzinfo=zone)
+        calls_before_dispatch = list(zone.calls)
+        hostile = replace(self.observation, observed_at=stamped)
+        result = self.dispatch(observations=(hostile,))
+        self.assertEqual(zone.calls, calls_before_dispatch)
+        self.assertEqual((result.decision, result.reason, result.attempted, result.prepared),
+                         ("UNKNOWN", "ORDER_OBSERVATION_TIME_MISSING", False, None))
+        self.assertEqual(self.rows(), [])
+        utc = self.dispatch()
+        self.assertEqual((utc.attempted, utc.accepted, utc.confirmed), (True, "CONFIRMED", "CONFIRMED"))
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_supported_fixed_offset_observation_dispatches(self):
+        fixed = self.now.astimezone(timezone(timedelta(hours=1)))
+        observation = replace(self.observation, observed_at=fixed)
+        prepared = self.prepare(observations=(observation,)).prepared
+        self.assertIsNotNone(prepared)
+        result = self.dispatch(
+            observations=(observation,),
+            candidate=prepared,
+            review=replace(self.review, request_binding=prepared.binding),
+            grant=replace(self.grant, binding=prepared.binding),
+        )
+        self.assertEqual((result.decision, result.attempted, result.accepted, result.confirmed),
+                         ("SIMULATED", True, "CONFIRMED", "CONFIRMED"))
+        self.assertEqual(result.prepared, prepared)
+        self.assertEqual(len(self.rows()), 1)
 
     def test_gm08_authorized_simulation_records_three_states(self):
         result = self.dispatch()

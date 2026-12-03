@@ -16,7 +16,7 @@ import sqlite3
 from typing import Callable
 
 from governance.connector_framework import sha256_payload
-from governance.mail_draft_review import MailDraft, bind_mail_draft
+from governance.mail_draft_review import MailAttachment, MailDraft, bind_mail_draft
 from governance.product_dry_run import DryRunGrant
 
 
@@ -153,6 +153,84 @@ def _synthetic_address(value: str) -> bool:
             and re.fullmatch(r"[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*", local) is not None)
 
 
+def _text_tuple(values: object) -> tuple[str, ...] | None:
+    if type(values) is not tuple or any(type(item) is not str for item in values):
+        return None
+    return values
+
+
+def _scope_snapshot(scope: object) -> tuple[str, ...] | None:
+    if type(scope) is not Scope:
+        return None
+    values = (
+        scope.tenant, scope.requester, scope.agent, scope.mailbox, scope.order,
+        scope.recipient, scope.source, scope.policy,
+    )
+    if any(type(value) is not str for value in values):
+        return None
+    return values
+
+
+def _draft_snapshot(draft: object) -> tuple | None:
+    if type(draft) is not MailDraft or type(draft.body) is not bytes or type(draft.attachments) is not tuple:
+        return None
+    texts = (
+        draft.mailbox_id, draft.source_message_id, draft.source_message_version,
+        draft.from_identity, draft.subject, draft.action_type,
+    )
+    if any(type(value) is not str for value in texts):
+        return None
+    recipients = []
+    for group in (draft.to, draft.cc, draft.bcc):
+        snapped = _text_tuple(group)
+        if snapped is None:
+            return None
+        recipients.append(snapped)
+    attachments = []
+    for attachment in draft.attachments:
+        if (type(attachment) is not MailAttachment or type(attachment.filename) is not str
+                or type(attachment.content) is not bytes):
+            return None
+        attachments.append((attachment.filename, attachment.content))
+    return (texts, tuple(recipients), draft.body, tuple(attachments))
+
+
+def _datetime_snapshot(value: object) -> tuple[int, ...] | None:
+    if type(value) is not datetime or type(value.tzinfo) is not timezone:
+        return None
+    offset = value.tzinfo.utcoffset(value)
+    if type(offset) is not timedelta:
+        return None
+    return (
+        value.year, value.month, value.day, value.hour, value.minute, value.second,
+        value.microsecond, value.fold, offset.days, offset.seconds, offset.microseconds,
+    )
+
+
+def _observation_snapshot(observation: object) -> tuple | None:
+    if type(observation) is not OrderObservation or type(observation.version) is not str:
+        return None
+    scope = _scope_snapshot(observation.scope)
+    observed = _datetime_snapshot(observation.observed_at)
+    if (scope is None or observed is None or type(observation.status) is not OrderStatus
+            or type(observation.status.value) is not str):
+        return None
+    return (scope, observation.version, observed, observation.status.value)
+
+
+def _prepared_snapshot(prepared: object) -> tuple | None:
+    """Return plain values only after every nested type is exact."""
+    if type(prepared) is not PreparedMail:
+        return None
+    scope = _scope_snapshot(prepared.scope)
+    draft = _draft_snapshot(prepared.draft)
+    observation = _observation_snapshot(prepared.observation)
+    if (scope is None or draft is None or observation is None or type(prepared.binding) is not str
+            or type(prepared.source_grant_id) is not str):
+        return None
+    return (scope, draft, prepared.binding, observation, prepared.source_grant_id)
+
+
 class OfflineOrderStatusMail:
     def __init__(
         self, database: Path, *, source_grant: SourceGrant, sender: str,
@@ -226,10 +304,7 @@ class OfflineOrderStatusMail:
         matches = [item for item in observations if item.scope == scope]
         if not matches:
             return self._unknown("ORDER_OBSERVATION_MISSING")
-        if any(
-            not isinstance(item.observed_at, datetime) or item.observed_at.utcoffset() is None
-            for item in matches
-        ):
+        if any(_datetime_snapshot(item.observed_at) is None for item in matches):
             return self._unknown("ORDER_OBSERVATION_TIME_MISSING")
         if any(item.observed_at > now for item in matches):
             return self._unknown("ORDER_OBSERVATION_IN_FUTURE")
@@ -293,16 +368,20 @@ class OfflineOrderStatusMail:
                 current = self._prepare(request, observations, now, db)
                 if current.prepared is None:
                     return current
-                if candidate != current.prepared:
+                candidate_snapshot = _prepared_snapshot(candidate)
+                prepared_snapshot = _prepared_snapshot(current.prepared)
+                if (candidate_snapshot is None or prepared_snapshot is None
+                        or candidate_snapshot != prepared_snapshot):
                     return Result("DENY", "REVIEWED_ACTION_CHANGED")
+                canonical = current.prepared
                 if (review is None or review.revoked is not False
-                        or review.request_binding != candidate.binding or not _identifier(review.reviewer)
+                        or review.request_binding != canonical.binding or not _identifier(review.reviewer)
                         or review.reviewer in (request.scope.requester, request.scope.agent)
                         or not _valid_window(review.issued_at, review.expires_at, now)):
                     return Result("DENY", "REVIEW_MISSING_OR_INVALID")
                 if (grant is None or not _identifier(grant.grant_id)
                         or grant.grant_id == self.source_grant.grant_id
-                        or grant.binding != candidate.binding
+                        or grant.binding != canonical.binding
                         or not _valid_window(grant.issued_at, grant.expires_at, now)
                         or self._revoked(db, grant.grant_id)):
                     return Result("DENY", "SIMULATION_GRANT_INVALID")
@@ -313,25 +392,25 @@ class OfflineOrderStatusMail:
                            dispatch_grant_hash, policy_hash, attempted_at, accepted_at, confirmed_at, outcome
                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(attempt_hash) DO NOTHING""",
-                    (attempt, candidate.binding, sha256_payload([
-                        candidate.scope.source, candidate.observation.version,
-                        candidate.observation.observed_at.isoformat(),
-                    ]), sha256_payload(candidate.source_grant_id), sha256_payload(grant.grant_id),
-                     sha256_payload(candidate.scope.policy), now.isoformat(),
+                    (attempt, canonical.binding, sha256_payload([
+                        canonical.scope.source, canonical.observation.version,
+                        canonical.observation.observed_at.isoformat(),
+                    ]), sha256_payload(canonical.source_grant_id), sha256_payload(grant.grant_id),
+                     sha256_payload(canonical.scope.policy), now.isoformat(),
                      None if outcome is Simulation.TIMEOUT else now.isoformat(),
                      now.isoformat() if outcome is Simulation.CONFIRMED else None, outcome.value),
                 )
                 if saved.rowcount != 1:
                     previous = db.execute(
                         "SELECT outcome FROM simulated_order_mail WHERE attempt_hash = ? AND action_binding = ?",
-                        (attempt, candidate.binding),
+                        (attempt, canonical.binding),
                     ).fetchone()
                     return Result(
                         "DENY", "ACTION_ALREADY_ATTEMPTED",
                         previous_outcome=Simulation(previous[0]) if previous is not None else None,
                     )
             return Result(
-                "SIMULATED", outcome.value, prepared=candidate, attempted=True,
+                "SIMULATED", outcome.value, prepared=canonical, attempted=True,
                 accepted="UNKNOWN" if outcome is Simulation.TIMEOUT else "CONFIRMED",
                 confirmed="CONFIRMED" if outcome is Simulation.CONFIRMED else "UNKNOWN",
             )
