@@ -14,6 +14,16 @@ ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.governance
 
 
+def _approval_decision_report(evidence: dict) -> dict[str, object]:
+    report: dict[str, object] = {
+        "decision": evidence.get("decision"),
+        "reason": evidence.get("reason"),
+    }
+    if "http_status" in evidence:
+        report["http_status"] = evidence["http_status"]
+    return report
+
+
 def _synthetic_approvals() -> dict:
     # Independent temporary test fixtures, never repository adoption evidence.
     return {
@@ -48,7 +58,7 @@ def _write_approval_tree(tmp_path: Path, *, approvals: dict | None = None, manif
 def test_valid_two_approval_chain_passes() -> None:
     evidence = verify_policy_approvals()
 
-    assert evidence["decision"] == "PASS"
+    assert evidence["decision"] == "PASS", _approval_decision_report(evidence)
     assert evidence["reason"] == "GITHUB_ACTIONS_POLICY_REVIEW_ADOPTION_VALID"
     assert evidence["required_approvers"] == 2
 
@@ -129,7 +139,7 @@ def test_placeholder_signatures_are_non_production_scaffolding(tmp_path: Path) -
 
 def test_repository_approvals_are_real_ci_policy_adoption() -> None:
     evidence = verify_policy_approvals()
-    assert evidence["decision"] == "PASS"
+    assert evidence["decision"] == "PASS", _approval_decision_report(evidence)
     assert evidence["placeholder_signatures"] is False
     assert evidence["production_signatures"] is False
     assert evidence["policy_adopted"] is True
