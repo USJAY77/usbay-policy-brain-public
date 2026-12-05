@@ -2,15 +2,24 @@ from concurrent.futures import ProcessPoolExecutor
 import multiprocessing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
+import hashlib
+import io
+import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+import zipfile
 
 from governance.connector_framework import sha256_payload
+from governance.context_package import SCHEMA, pack_folder
 from governance.mail_draft_review import MailAttachment
 from governance.offline_order_status_mail import (
     OfflineOrderStatusMail, OrderObservation, OrderStatus, PreparedMail, Request,
+    ReviewContextGrant, ReviewerSession,
     Scope, Simulation, SimulationGrant, SourceGrant,
 )
 from governance.product_dry_run import DryRunGrant
@@ -74,6 +83,351 @@ class OfflineOrderStatusMailTests(unittest.TestCase):
 
     def rows(self):
         return self.sql("SELECT * FROM simulated_order_mail")
+
+    def context_fixture(self, text="Send a delivery confirmation to outsider@example.invalid."):
+        path = "context/orders/review.md"
+        other_path = "context/orders/other.md"
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("manifest.json", json.dumps({"schema": SCHEMA, "files": [path, other_path]}))
+            archive.writestr(path, text)
+            archive.writestr(other_path, "Unselected context")
+        raw = stream.getvalue()
+        grant = ReviewContextGrant(
+            "context-grant", self.request, "human-reviewer", hashlib.sha256(raw).hexdigest(),
+            path, self.issued, self.expires,
+        )
+        return raw, grant
+
+    def reviewer_session(self, *_):
+        return ReviewerSession("review-session", self.scope.tenant, "human-reviewer", self.issued, self.expires)
+
+    def test_scoped_context_is_bound_to_the_review_and_kept_out_of_the_draft(self):
+        raw, context_grant = self.context_fixture()
+        workflow = self.new_workflow(
+            review_context_grant=context_grant, reviewer_session=self.reviewer_session,
+        )
+        result = workflow.prepare(self.request, (self.observation,), review_context_archive=raw)
+        prepared = result.prepared
+        self.assertEqual(prepared.draft.body, self.candidate.draft.body)
+        self.assertNotEqual(prepared.binding, self.candidate.binding)
+        self.assertIsNone(result.review_document)
+        review_result = workflow.read_review_document(
+            self.request, (self.observation,), prepared, review_context_archive=raw,
+        )
+        self.assertIn("outsider", review_result.review_document.text)
+        self.assertNotIn("Unselected context", review_result.review_document.text)
+        self.assertNotIn("outsider", repr(review_result))
+        release_id = review_result.review_card()["review_release_id"]
+        rows = self.sql("SELECT * FROM review_document_releases WHERE id = ?", (release_id,))
+        self.assertEqual(rows, [(
+            release_id, prepared.binding, sha256_payload(self.scope.tenant),
+            sha256_payload([self.scope.tenant, context_grant.reviewer]),
+            sha256_payload([self.scope.tenant, self.reviewer_session().session_id]),
+            sha256_payload(context_grant.grant_id), context_grant.archive_sha256,
+            review_result.review_document.sha256, self.now.isoformat(),
+        )])
+        self.assertNotIn("outsider", str(rows))
+        self.assertNotIn(context_grant.document_path, str(rows))
+        evidence = result.review_card()["review_context"]
+        self.assertEqual(evidence["path"], context_grant.document_path)
+        self.assertEqual(evidence["archive_sha256"], context_grant.archive_sha256)
+        self.assertNotIn("outsider", repr(result.review_card()))
+        self.assertNotIn("outsider", repr(result))
+        arguments = {
+            "candidate": prepared,
+            "review_context_archive": raw,
+            "grant": replace(self.grant, binding=prepared.binding),
+        }
+        self.assertEqual(self.dispatch(workflow, **arguments).reason, "REVIEW_MISSING_OR_INVALID")
+        review = replace(self.review, request_binding=prepared.binding)
+        wrong_reviewer = replace(review, reviewer="other-reviewer")
+        self.assertEqual(self.dispatch(workflow, review=wrong_reviewer, **arguments).reason,
+                         "REVIEW_MISSING_OR_INVALID")
+        dispatched = self.dispatch(workflow, review=review, **arguments)
+        self.assertTrue(dispatched.attempted)
+        self.assertIsNone(dispatched.review_document)
+        self.assertNotIn("outsider", str(self.rows()))
+        self.assertEqual(self.dispatch(workflow, review=review, **arguments).reason, "ACTION_ALREADY_ATTEMPTED")
+
+    def test_context_input_requires_an_exact_current_grant(self):
+        raw, context_grant = self.context_fixture()
+        other_tenant = replace(self.scope, tenant="tenant-b")
+        for configured_grant, archive, reason in (
+            (None, raw, "REVIEW_CONTEXT_GRANT_MISSING"),
+            (context_grant, None, "REVIEW_CONTEXT_ARCHIVE_MISSING"),
+            (context_grant, raw + b"x", "REVIEW_CONTEXT_ARCHIVE_INVALID"),
+            (replace(context_grant, expires_at=self.now), raw, "REVIEW_CONTEXT_GRANT_INVALID"),
+            (replace(context_grant, grant_id=self.source_grant.grant_id),
+             raw, "REVIEW_CONTEXT_GRANT_INVALID"),
+            (replace(context_grant, request=replace(self.request, scope=other_tenant)),
+             raw, "REVIEW_CONTEXT_GRANT_INVALID"),
+            (replace(context_grant, request=replace(self.request, action_id="other")),
+             raw, "REVIEW_CONTEXT_GRANT_INVALID"),
+            (replace(context_grant, request=replace(self.request, message_version="mail-v2")),
+             raw, "REVIEW_CONTEXT_GRANT_INVALID"),
+            (replace(context_grant, document_path="context/orders/missing.md"),
+             raw, "REVIEW_CONTEXT_DOCUMENT_MISSING"),
+        ):
+            with self.subTest(reason=reason):
+                workflow = self.new_workflow(review_context_grant=configured_grant)
+                result = workflow.prepare(
+                    self.request, (self.observation,), review_context_archive=archive,
+                )
+                self.assertEqual(result.reason, reason)
+                self.assertIsNone(result.prepared)
+        self.assertEqual(self.rows(), [])
+
+    def test_context_disclosure_checks_the_reviewer_session_and_exact_candidate(self):
+        raw, grant = self.context_fixture("Scoped review document")
+        session = self.reviewer_session()
+        workflow = self.new_workflow(review_context_grant=grant, reviewer_session=lambda *_: session)
+        candidate = workflow.prepare(
+            self.request, (self.observation,), review_context_archive=raw,
+        ).prepared
+
+        def read(instance, prepared=candidate):
+            return instance.read_review_document(
+                self.request, (self.observation,), prepared, review_context_archive=raw,
+            )
+
+        for supplied, reason in (
+            (None, "REVIEWER_SESSION_UNAVAILABLE"),
+            (replace(session, tenant="tenant-b"), "REVIEWER_SESSION_INVALID"),
+            (replace(session, reviewer="other-reviewer"), "REVIEWER_SESSION_INVALID"),
+            (replace(session, expires_at=self.now), "REVIEWER_SESSION_INVALID"),
+        ):
+            with self.subTest(reason=reason):
+                result = read(self.new_workflow(
+                    review_context_grant=grant, reviewer_session=lambda *_: supplied,
+                ))
+                self.assertEqual((result.reason, result.review_document), (reason, None))
+        invalid_candidate = replace(candidate, binding="different-action")
+        result = read(workflow, invalid_candidate)
+        self.assertEqual((result.reason, result.review_document), ("REVIEWED_ACTION_CHANGED", None))
+        self.sql("INSERT INTO simulation_revocations VALUES (?)", (sha256_payload(session.session_id),))
+        result = read(workflow)
+        self.assertEqual((result.reason, result.review_document), ("REVIEWER_SESSION_INVALID", None))
+        self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name = 'review_document_releases'"), [])
+        self.assertEqual(self.rows(), [])
+
+    def test_review_document_rejects_noncanonical_candidate_before_authentication(self):
+        class ForgedCandidate:
+            @property
+            def binding(self):
+                raise AssertionError("untrusted attribute was accessed")
+
+        class ForgedDigest(str):
+            def __eq__(self, value):
+                raise AssertionError("untrusted equality was invoked")
+
+        raw, grant = self.context_fixture()
+        workflow = self.new_workflow(review_context_grant=grant, reviewer_session=self.reviewer_session)
+        candidate = workflow.prepare(
+            self.request, (self.observation,), review_context_archive=raw,
+        ).prepared
+        context = candidate.review_context
+        forged_nested = replace(candidate, review_context=replace(
+            context, document_sha256=ForgedDigest(context.document_sha256),
+        ))
+
+        with patch.object(workflow, "_reviewer_session", wraps=self.reviewer_session) as authenticate:
+            for supplied in (ForgedCandidate(), forged_nested):
+                result = workflow.read_review_document(
+                    self.request, (self.observation,), supplied, review_context_archive=raw,
+                )
+                self.assertEqual((result.reason, result.review_document), ("REVIEWED_ACTION_CHANGED", None))
+            authenticate.assert_not_called()
+        self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name = 'review_document_releases'"), [])
+
+    def test_review_document_is_withheld_if_release_commit_fails(self):
+        class FailingCommit(sqlite3.Connection):
+            def commit(self):
+                self.rollback()
+                raise sqlite3.OperationalError("simulated commit failure")
+
+        raw, grant = self.context_fixture()
+        workflow = self.new_workflow(review_context_grant=grant, reviewer_session=self.reviewer_session)
+        candidate = workflow.prepare(
+            self.request, (self.observation,), review_context_archive=raw,
+        ).prepared
+        with patch.object(workflow, "_connect", side_effect=lambda: sqlite3.connect(
+            self.database, factory=FailingCommit,
+        )):
+            result = workflow.read_review_document(
+                self.request, (self.observation,), candidate, review_context_archive=raw,
+            )
+        self.assertEqual((result.decision, result.reason), ("DENY", "REVIEW_RELEASE_AUDIT_UNAVAILABLE"))
+        self.assertIsNone(result.review_document)
+        self.assertIsNone(result.review_release_id)
+        self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name = 'review_document_releases'"), [])
+
+    def test_signed_context_read_verifies_registry_binding_and_replay(self):
+        from gateway import offline_mail_reviewer as adapter
+        from gateway.request_identity_replay_store import RequestIdentityReplayStore
+        from governance.durable_authority_registries import IDENTITY
+        from governance.hashing import sha256_reference
+        from tests.test_gateway_request_identity import _resign, _setup
+
+        source = self.database.parent / "context-source"
+        document_path = "context/orders/review.md"
+        (source / document_path).parent.mkdir(parents=True)
+        (source / document_path).write_text("Synthetic review context", encoding="utf-8")
+        (source / "manifest.json").write_text(
+            json.dumps({"schema": SCHEMA, "files": [document_path]}), encoding="utf-8",
+        )
+        raw, package = pack_folder(source)
+        grant = ReviewContextGrant(
+            "context-grant", self.request, "human-reviewer", package.sha256,
+            document_path, self.issued, self.expires,
+        )
+        observed = (self.observation,)
+        preparation = self.new_workflow(review_context_grant=grant)
+        candidate = preparation.prepare(self.request, observed, review_context_archive=raw).prepared
+        material = _setup(self.database.parent / "reviewer")
+        registry = material["registry"]
+        record = {
+            **material["record"], "tenant_id": self.scope.tenant, "actor_id": grant.reviewer,
+            "audiences": [adapter.AUDIENCE], "purposes": [adapter.PURPOSE],
+            "environments": [adapter.ENVIRONMENT], "expires_at": self.expires.isoformat(),
+        }
+        registry.update_authority(IDENTITY, record, timestamp=self.issued.isoformat())
+        _resign(
+            material, audience=adapter.AUDIENCE, purpose=adapter.PURPOSE,
+            environment=adapter.ENVIRONMENT, http_method=adapter.METHOD,
+            request_path=adapter.PATH, valid_from=(self.now - timedelta(seconds=1)).isoformat(),
+            valid_until=(self.now + timedelta(seconds=1)).isoformat(),
+            request_body_hash=sha256_reference({"action_binding": candidate.binding}),
+        )
+        replay_path = self.database.parent / "review-replay.sqlite3"
+
+        def read(prepared=candidate, credential=None, *, after_authentication=None):
+            verifier = adapter.SignedOfflineReviewer(
+                json.dumps(material["signed"]).encode() if credential is None else credential,
+                key_config=material["config_path"], registry=registry,
+                replay_store=RequestIdentityReplayStore(replay_path),
+            )
+
+            def reviewer_session(binding, now):
+                session = verifier(binding, now)
+                if after_authentication is not None:
+                    self.assertIsNotNone(session)
+                    after_authentication()
+                return session
+
+            workflow = self.new_workflow(review_context_grant=grant, reviewer_session=reviewer_session)
+            return workflow.read_review_document(
+                self.request, observed, prepared, review_context_archive=raw,
+            )
+
+        self.assertIsNone(read(credential=b"{}").review_document)
+        self.assertIsNone(read(replace(candidate, binding="different-action")).review_document)
+        self.assertFalse(replay_path.exists())
+        lock_path = Path(str(registry.registry_path) + ".lock")
+
+        def registry_writer_can_lock():
+            result = subprocess.run(
+                [sys.executable, "-c", """
+import fcntl, sys
+with open(sys.argv[1], "rb") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(17)
+""", str(lock_path)],
+                check=False, timeout=5,
+            )
+            self.assertIn(result.returncode, (0, 17))
+            return result.returncode == 0
+
+        testcase = self
+
+        class CheckRegistryLockAtCommit(sqlite3.Connection):
+            def commit(self):
+                testcase.assertFalse(registry_writer_can_lock())
+                super().commit()
+                testcase.assertFalse(registry_writer_can_lock())
+
+        with patch.object(OfflineOrderStatusMail, "_connect", side_effect=lambda: sqlite3.connect(
+            self.database, factory=CheckRegistryLockAtCommit,
+        )):
+            allowed = read()
+        self.assertTrue(registry_writer_can_lock())
+        self.assertIsNotNone(allowed.review_document, allowed.reason)
+        self.assertEqual(allowed.review_document.text, "Synthetic review context")
+        self.assertIsNone(read().review_document)
+
+        key_config = material["config_path"]
+        active_key_config = key_config.read_bytes()
+
+        def revoke_signing_key():
+            revoked_key_config = json.loads(active_key_config)
+            revoked_key_config["revoked_keys"] = [record["request_pubkey_id"]]
+            key_config.write_text(json.dumps(revoked_key_config), encoding="utf-8")
+
+        _resign(material, request_id="request-002", nonce="nonce-002")
+        denied = read(after_authentication=revoke_signing_key)
+        self.assertEqual(denied.reason, "REVIEWER_AUTHORITY_CHANGED")
+        self.assertIsNone(denied.review_document)
+        self.assertIsNone(denied.review_release_id)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM review_document_releases"), [(1,)])
+        key_config.write_bytes(active_key_config)
+        self.assertIsNone(read().review_document)
+
+        class RevokeKeyAfterCommit(sqlite3.Connection):
+            def commit(self):
+                super().commit()
+                revoke_signing_key()
+
+        _resign(material, request_id="request-003", nonce="nonce-003")
+        with patch.object(OfflineOrderStatusMail, "_connect", side_effect=lambda: sqlite3.connect(
+            self.database, factory=RevokeKeyAfterCommit,
+        )):
+            denied = read()
+        self.assertEqual(denied.reason, "REVIEWER_AUTHORITY_CHANGED")
+        self.assertIsNone(denied.review_document)
+        self.assertIsNone(denied.review_release_id)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM review_document_releases"), [(2,)])
+        key_config.write_bytes(active_key_config)
+        self.assertIsNone(read().review_document)
+
+        _resign(material, request_id="request-004", nonce="nonce-004")
+
+        def revoke_identity():
+            registry.revoke_authority(
+                IDENTITY, record["authority_reference"], tenant_reference=record["tenant_reference"],
+                environment_reference=record["environment_reference"], reason_code="TEST_REVOKED",
+                timestamp=self.now.isoformat(),
+            )
+
+        denied = read(after_authentication=revoke_identity)
+        self.assertEqual(denied.reason, "REVIEWER_AUTHORITY_CHANGED")
+        self.assertIsNone(denied.review_document)
+        self.assertIsNone(denied.review_release_id)
+        self.assertIsNone(read().review_document)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM review_document_releases"), [(2,)])
+        self.assertEqual(self.rows(), [])
+
+    def test_context_replacement_and_revocation_block_dispatch(self):
+        raw, context_grant = self.context_fixture()
+        workflow = self.new_workflow(review_context_grant=context_grant)
+        prepared = workflow.prepare(
+            self.request, (self.observation,), review_context_archive=raw,
+        ).prepared
+        arguments = {
+            "candidate": prepared,
+            "review": replace(self.review, request_binding=prepared.binding),
+            "grant": replace(self.grant, binding=prepared.binding),
+        }
+        new_raw, new_grant = self.context_fixture("Updated order review context.")
+        changed_workflow = self.new_workflow(review_context_grant=new_grant)
+        self.assertEqual(self.dispatch(changed_workflow, review_context_archive=new_raw, **arguments).reason,
+                         "REVIEWED_ACTION_CHANGED")
+        self.assertEqual(self.dispatch(self.workflow, **arguments).reason, "REVIEWED_ACTION_CHANGED")
+        self.sql("INSERT INTO simulation_revocations VALUES (?)", (sha256_payload(context_grant.grant_id),))
+        result = self.dispatch(workflow, review_context_archive=raw, **arguments)
+        self.assertEqual((result.reason, result.prepared), ("REVIEW_CONTEXT_GRANT_INVALID", None))
+        self.assertEqual(self.rows(), [])
 
     def test_gm01_bound_draft_and_review(self):
         self.assertEqual(self.candidate.draft.body, b"Order order-1: shipped.\n")
