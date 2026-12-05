@@ -1,1 +1,2 @@
 Synthetic fixture for an isolated GitHub required-check rehearsal.
+Round 2: automated revocation of a check on a fresh synthetic commit.
