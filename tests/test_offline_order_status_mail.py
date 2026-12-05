@@ -348,10 +348,21 @@ with open(sys.argv[1], "rb") as lock:
                 super().commit()
                 testcase.assertFalse(registry_writer_can_lock())
 
-        with patch.object(OfflineOrderStatusMail, "_connect", side_effect=lambda: sqlite3.connect(
-            self.database, factory=CheckRegistryLockAtCommit,
-        )):
+        revalidate = adapter.revalidate_gateway_request_identity
+
+        def revalidate_under_registry_lock(*args, **kwargs):
+            self.assertFalse(registry_writer_can_lock())
+            return revalidate(*args, **kwargs)
+
+        with (
+            patch.object(adapter, "revalidate_gateway_request_identity",
+                         side_effect=revalidate_under_registry_lock) as revalidation,
+            patch.object(OfflineOrderStatusMail, "_connect", side_effect=lambda: sqlite3.connect(
+                self.database, factory=CheckRegistryLockAtCommit,
+            )),
+        ):
             allowed = read()
+        revalidation.assert_called_once()
         self.assertTrue(registry_writer_can_lock())
         self.assertIsNotNone(allowed.review_document, allowed.reason)
         self.assertEqual(allowed.review_document.text, "Synthetic review context")

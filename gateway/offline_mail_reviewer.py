@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from gateway.request_identity import (
+    RequestIdentityError,
     authenticate_gateway_request,
     parse_unique_json_object,
     revalidate_gateway_request_identity,
@@ -51,11 +52,10 @@ class SignedOfflineReviewer:
             path=PATH,
             request_key_config_path=self._key_config,
             authority_registry=self._registry,
-            now=now,
         )
         identity = authenticate_gateway_request(
             **verification, expected_audience=AUDIENCE, expected_purpose=PURPOSE,
-            expected_environment=ENVIRONMENT,
+            expected_environment=ENVIRONMENT, now=now,
         )
         valid_from = datetime.fromisoformat(identity.valid_from)
         valid_until = datetime.fromisoformat(identity.valid_until)
@@ -63,7 +63,6 @@ class SignedOfflineReviewer:
             return None
         if self._replay_store.reserve(identity, reserved_at=now.isoformat()).status != RESERVED:
             return None
-        revalidate_gateway_request_identity(identity, **verification)
         session_id = sha256_reference({
             "identity_reference": identity.identity_reference,
             "request_id": identity.request_id,
@@ -83,12 +82,14 @@ class SignedOfflineReviewer:
                     IDENTITY, identity.identity_reference,
                     expected_event_hash=identity.identity_event_hash, clock=clock,
                 ) as admitted_at:
-                    verify_current_key()
+                    revalidate_gateway_request_identity(
+                        identity, **verification, now=admitted_at,
+                    )
                     yield admitted_at
                     # The key file has its own update path. If it changed during
                     # the commit, keep the admission record and withhold the text.
                     verify_current_key()
-            except (AuthorityRegistryError, RequestSignatureError) as exc:
+            except (AuthorityRegistryError, RequestIdentityError, RequestSignatureError) as exc:
                 raise ReviewerAuthorityChanged from exc
 
         return ReviewerSession(
