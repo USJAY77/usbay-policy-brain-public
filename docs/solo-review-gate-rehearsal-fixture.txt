@@ -1,2 +1,3 @@
 Synthetic fixture for an isolated GitHub required-check rehearsal.
 Round 2: automated revocation of a check on a fresh synthetic commit.
+Round 3: verify a rehearsal-only owner signal and measure observed revocation latency.
