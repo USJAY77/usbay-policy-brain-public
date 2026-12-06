@@ -7,9 +7,11 @@ on:
       - .github/workflows/synthetic-release-issuer-intake.yml
       - audit/__init__.py
       - audit/export_input_contract.py
+      - audit/preissued_release_proof.py
       - audit/release_issuer_intake.py
       - requirements-ci.txt
       - tests/__init__.py
+      - tests/test_preissued_release_proof.py
       - tests/test_release_issuer_intake.py
 
 permissions:
@@ -46,4 +48,5 @@ jobs:
         run: |
           set -euo pipefail
           export PYTHONPATH="$PWD/python:$PWD"
-          "$RUNNER_TEMP/usbay-release-issuer-venv/bin/python" -m unittest -v tests.test_release_issuer_intake
+          "$RUNNER_TEMP/usbay-release-issuer-venv/bin/python" -m unittest -v \
+            tests.test_release_issuer_intake tests.test_preissued_release_proof
