@@ -4,6 +4,9 @@ import copy
 import base64
 import hashlib
 import json
+from email.message import Message
+from io import BytesIO
+from urllib.error import HTTPError
 
 import pytest
 
@@ -152,6 +155,54 @@ def test_api_failure_is_not_offline_approval():
     result = verify_github_adoption(record, MANIFEST, POLICY, HEAD, get=unavailable)
     assert result["decision"] == "FAIL_CLOSED"
     assert result["policy_adopted"] is False
+
+
+@pytest.mark.parametrize(
+    "headers,expected",
+    [
+        (
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1796574880", "Retry-After": "30"},
+            {"github_rate_limit_remaining": 0, "github_rate_limit_reset": 1796574880,
+             "github_retry_after_seconds": 30},
+        ),
+        (
+            {"X-RateLimit-Remaining": "secret-header-value", "Retry-After": "invalid",
+             "Set-Cookie": "synthetic-cookie"},
+            {},
+        ),
+        (None, {}),
+    ],
+)
+def test_http_denial_records_only_bounded_endpoint_and_rate_limit_fields(headers, expected):
+    record, responses, _ = fixture()
+    message = None
+    if headers is not None:
+        message = Message()
+        for name, value in headers.items():
+            message[name] = value
+    body = BytesIO(b"synthetic response body")
+    response_error = HTTPError("https://example.invalid/?access_token=synthetic-token", 403,
+                               "synthetic error message", message, body)
+
+    def get(path):
+        if path.startswith("pulls/410/reviews?"):
+            raise response_error
+        return responses[path]
+
+    result = verify_github_adoption(record, MANIFEST, POLICY, HEAD, get=get)
+    assert result == {
+        "decision": "FAIL_CLOSED",
+        "reason": "GITHUB_POLICY_ADOPTION_SOURCE_HTTP_ERROR",
+        "fail_closed": True,
+        "silent_pass": False,
+        "policy_adopted": False,
+        "production_signatures": False,
+        "merge_authorized": False,
+        "http_status": 403,
+        "github_endpoint": "policy_reviews",
+        **expected,
+    }
+    assert body.tell() == 0
 
 
 def test_changed_head_during_read_fails_closed():

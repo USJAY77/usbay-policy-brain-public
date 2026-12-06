@@ -19,8 +19,10 @@ def _approval_decision_report(evidence: dict) -> dict[str, object]:
         "decision": evidence.get("decision"),
         "reason": evidence.get("reason"),
     }
-    if "http_status" in evidence:
-        report["http_status"] = evidence["http_status"]
+    for field in ("http_status", "github_endpoint", "github_rate_limit_remaining",
+                  "github_rate_limit_reset", "github_retry_after_seconds"):
+        if field in evidence:
+            report[field] = evidence[field]
     return report
 
 
