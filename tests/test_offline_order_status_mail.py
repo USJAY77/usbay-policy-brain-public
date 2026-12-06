@@ -178,6 +178,29 @@ class OfflineOrderStatusMailTests(unittest.TestCase):
                 self.assertIsNone(result.prepared)
         self.assertEqual(self.rows(), [])
 
+    def test_context_grant_rejects_equal_non_request_standin(self):
+        class ForgedRequest:
+            scope = self.scope
+            action_id = "other-action"
+            message_id = "other-message"
+            message_version = "mail-v2"
+
+            def __eq__(self, other):
+                raise AssertionError("untrusted equality was invoked")
+
+            def __ne__(self, other):
+                return False
+
+        raw, context_grant = self.context_fixture()
+        workflow = self.new_workflow(review_context_grant=context_grant)
+        result = workflow.prepare(
+            ForgedRequest(), (self.observation,), review_context_archive=raw,
+        )
+
+        self.assertEqual((result.decision, result.reason, result.prepared),
+                         ("DENY", "REVIEW_CONTEXT_GRANT_INVALID", None))
+        self.assertEqual(self.rows(), [])
+
     def test_context_disclosure_checks_the_reviewer_session_and_exact_candidate(self):
         raw, grant = self.context_fixture("Scoped review document")
         session = self.reviewer_session()

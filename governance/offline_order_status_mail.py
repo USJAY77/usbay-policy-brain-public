@@ -401,6 +401,7 @@ class OfflineOrderStatusMail:
                 or context_grant.grant_id == grant.grant_id
                 or not _identifier(context_grant.reviewer)
                 or context_grant.reviewer in (scope.requester, scope.agent)
+                or type(request) is not Request
                 or request != context_grant.request
                 or not _valid_window(context_grant.issued_at, context_grant.expires_at, now)
                 or self._revoked(db, context_grant.grant_id)
