@@ -1,0 +1,49 @@
+name: Synthetic release issuer intake
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/synthetic-release-issuer-intake.yml
+      - audit/__init__.py
+      - audit/export_input_contract.py
+      - audit/release_issuer_intake.py
+      - requirements-ci.txt
+      - tests/__init__.py
+      - tests/test_release_issuer_intake.py
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-release-issuer-intake:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Checkout the exact candidate
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Verify source and install locked validation dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          python3 -m venv "$RUNNER_TEMP/usbay-release-issuer-venv"
+          "$RUNNER_TEMP/usbay-release-issuer-venv/bin/python" -m pip --isolated install \
+            --require-hashes -r requirements-ci.txt
+
+      - name: Validate the synthetic release handoff
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/python:$PWD"
+          "$RUNNER_TEMP/usbay-release-issuer-venv/bin/python" -m unittest -v tests.test_release_issuer_intake
