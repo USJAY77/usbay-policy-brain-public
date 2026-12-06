@@ -21,6 +21,7 @@ GOVERNANCE_FILES = {
     "tests/test_governance_validation.py",
     "tests/test_hydra_consensus.py",
     "tests/test_node_attestation.py",
+    "tests/test_offline_order_status_mail.py",
     "tests/test_policy_verification_workflow.py",
     "tests/test_public_release_safety.py",
     "tests/test_redis_store.py",
