@@ -14,14 +14,16 @@ ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.governance
 
 
-def _approval_decision_report(evidence: dict) -> dict[str, object]:
+def _approval_decision_report(evidence: dict) -> str:
     report: dict[str, object] = {
         "decision": evidence.get("decision"),
         "reason": evidence.get("reason"),
     }
-    if "http_status" in evidence:
-        report["http_status"] = evidence["http_status"]
-    return report
+    for field in ("http_status", "github_endpoint", "github_rate_limit_remaining",
+                  "github_rate_limit_reset", "github_retry_after_seconds"):
+        if field in evidence:
+            report[field] = evidence[field]
+    return json.dumps(report, separators=(",", ":"))
 
 
 def _synthetic_approvals() -> dict:

@@ -56,8 +56,45 @@ def _pr_state(pr):
             pr.get("merge_commit_sha"), (pr.get("head", {}).get("repo") or {}).get("full_name"))
 
 
+def _github_http_diagnostics(error: HTTPError, request_path: str) -> dict:
+    path = request_path.partition("?")[0]
+    routes = {
+        "": "repository",
+        f"pulls/{PR}": "policy_pull_request",
+        f"pulls/{PR}/reviews": "policy_reviews",
+        f"issues/{PR}/comments": "policy_comments",
+        "contents/governance/approved_github_actions_policy.manifest.json": "policy_manifest",
+        "contents/governance/approved_github_actions_policy.json": "policy_bundle",
+        f"contents/{APPROVAL_PATH}": "policy_approval_record",
+    }
+    route = routes.get(path, "unknown")
+    if route == "unknown":
+        if re.fullmatch(r"git/commits/[0-9a-f]{40}", path):
+            route = "policy_commit"
+        elif re.fullmatch(r"compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}", path):
+            route = "policy_commit_comparison"
+    details = {"http_status": error.code, "github_endpoint": route}
+    if error.headers is not None:
+        for header, field in (
+            ("X-RateLimit-Remaining", "github_rate_limit_remaining"),
+            ("X-RateLimit-Reset", "github_rate_limit_reset"),
+            ("Retry-After", "github_retry_after_seconds"),
+        ):
+            value = error.headers.get(header)
+            if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value):
+                details[field] = int(value)
+    return details
+
+
 def verify_github_adoption(record, manifest, policy, head, *, get=github_get):
     """Reject unsigned local assertions; resolve owner, mandate and reviews live."""
+    request_path = ""
+
+    def read(path):
+        nonlocal request_path
+        request_path = path
+        return get(path)
+
     try:
         required = {"schema", "repository", "pr", "manifest_sha256",
                     "policy_sha256", "verification_mode"}
@@ -69,19 +106,19 @@ def verify_github_adoption(record, manifest, policy, head, *, get=github_get):
             return _fail("GITHUB_POLICY_ADOPTION_MODE_UNKNOWN")
         if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
             return _fail("GITHUB_POLICY_ADOPTION_SHA_MALFORMED")
-        pr = get(f"pulls/{PR}")
+        pr = read(f"pulls/{PR}")
         candidate = pr["head"]["sha"]
         if not isinstance(candidate, str) or not re.fullmatch(r"[0-9a-f]{40}", candidate):
             return _fail("GITHUB_POLICY_ADOPTION_SHA_MALFORMED")
         target = binding(candidate, manifest, policy)
         if any(record[key] != target[key] for key in ("manifest_sha256", "policy_sha256")):
             return _fail("GITHUB_ACTIONS_POLICY_APPROVALS_MANIFEST_HASH_MISMATCH")
-        if (_file(get, "governance/approved_github_actions_policy.manifest.json", candidate) != manifest
-                or _file(get, "governance/approved_github_actions_policy.json", candidate) != policy):
+        if (_file(read, "governance/approved_github_actions_policy.manifest.json", candidate) != manifest
+                or _file(read, "governance/approved_github_actions_policy.json", candidate) != policy):
             return _fail("GITHUB_POLICY_REVIEWED_BYTES_MISMATCH")
-        if json.loads(_file(get, APPROVAL_PATH, candidate)) != record:
+        if json.loads(_file(read, APPROVAL_PATH, candidate)) != record:
             return _fail("GITHUB_POLICY_REVIEWED_SPECIFICATION_MISMATCH")
-        repo = get("")
+        repo = read("")
         owner = repo["owner"]
         if repo["full_name"] != REPO or owner.get("type") != "User" or type(owner.get("id")) is not int:
             return _fail("GITHUB_POLICY_OWNER_NOT_VERIFIABLE")
@@ -94,18 +131,18 @@ def verify_github_adoption(record, manifest, policy, head, *, get=github_get):
             # Durable adoption after a separately authorized merge: its actual
             # tree must equal the exact PR head reviewed by both accounts.
             merged = pr["merge_commit_sha"]
-            if get(f"git/commits/{merged}")["tree"]["sha"] != get(f"git/commits/{candidate}")["tree"]["sha"]:
+            if read(f"git/commits/{merged}")["tree"]["sha"] != read(f"git/commits/{candidate}")["tree"]["sha"]:
                 return _fail("GITHUB_POLICY_MERGE_TREE_MISMATCH")
-            if json.loads(_file(get, APPROVAL_PATH, merged)) != record:
+            if json.loads(_file(read, APPROVAL_PATH, merged)) != record:
                 return _fail("GITHUB_POLICY_MERGED_RECORD_MISMATCH")
             if head != merged:
-                comparison = get(f"compare/{merged}...{head}")
+                comparison = read(f"compare/{merged}...{head}")
                 if not (comparison.get("status") == "ahead"
                         and comparison.get("merge_base_commit", {}).get("sha") == merged):
                     return _fail("GITHUB_POLICY_ADOPTION_NOT_IN_CHECKOUT_HISTORY")
         else:
             return _fail("GITHUB_POLICY_PR_CLOSED_WITHOUT_ADOPTION")
-        comments = _pages(get, f"issues/{PR}/comments")
+        comments = _pages(read, f"issues/{PR}/comments")
         mandates = [comment for comment in comments
                     if comment.get("user", {}).get("id") == owner["id"]
                     and comment.get("user", {}).get("type") == "User"
@@ -127,17 +164,17 @@ def verify_github_adoption(record, manifest, policy, head, *, get=github_get):
         if (not isinstance(roles, dict) or set(roles) != set(REVIEWERS)
                 or set(roles.values()) != {"governance_owner", "security_reviewer"}):
             return _fail("GITHUB_POLICY_OWNER_ROLES_INVALID")
-        reviews = _pages(get, f"pulls/{PR}/reviews")
+        reviews = _pages(read, f"pulls/{PR}/reviews")
         # Native Approve approves the exact head containing this specification
         # and policy. Scope/authority come from the explicit owner mandate, not
         # an invented review-body declaration. Nonempty conflicting text fails.
         observed = collect(reviews, target, allow_empty_approval=True)
         if observed["pending_reviewers"]:
             return _fail("GITHUB_POLICY_SCOPED_REVIEWS_PENDING")
-        if (_pages(get, f"issues/{PR}/comments") != comments
-                or _pages(get, f"pulls/{PR}/reviews") != reviews):
+        if (_pages(read, f"issues/{PR}/comments") != comments
+                or _pages(read, f"pulls/{PR}/reviews") != reviews):
             return _fail("GITHUB_POLICY_DECISIONS_CHANGED_DURING_READ")
-        after = get(f"pulls/{PR}")
+        after = read(f"pulls/{PR}")
         if _pr_state(after) != _pr_state(pr):
             return _fail("GITHUB_POLICY_PR_CHANGED_DURING_READ")
         return {
@@ -153,6 +190,6 @@ def verify_github_adoption(record, manifest, policy, head, *, get=github_get):
             "activation_authorized": False, "evidence_source": "LIVE_GITHUB_API_OBSERVATION",
         }
     except HTTPError as error:
-        return dict(_fail("GITHUB_POLICY_ADOPTION_SOURCE_HTTP_ERROR"), http_status=error.code)
+        return dict(_fail("GITHUB_POLICY_ADOPTION_SOURCE_HTTP_ERROR"), **_github_http_diagnostics(error, request_path))
     except Exception:
         return _fail("GITHUB_POLICY_ADOPTION_EVIDENCE_UNAVAILABLE_OR_MALFORMED")
