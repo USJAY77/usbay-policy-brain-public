@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 try:
     import fcntl
@@ -284,6 +284,28 @@ class DurableAuthorityRegistry:
 
     def resolve_attestation(self, authority_reference: str, **criteria: Any) -> dict[str, Any]:
         return self.resolve_authority(ATTESTATION, authority_reference, **criteria).to_dict()
+
+    @contextmanager
+    def hold_current_event(
+        self, domain: str, authority_reference: str, *, expected_event_hash: str,
+        clock: Callable[[], datetime],
+    ) -> Iterator[datetime]:
+        """Pin a previously verified event through its caller's local commit."""
+        with self._storage_lock(exclusive=False):
+            event = _latest_from_events(self._verified_events(), domain, authority_reference)
+            if event is None or event["event_hash"] != expected_event_hash:
+                raise AuthorityRegistryError("AUTHORITY_EVENT_CHANGED")
+            record = event["record"]
+            now = clock()
+            if (
+                not isinstance(now, datetime) or now.utcoffset() is None
+                or _record_malformed_reason(record)
+                or _time_validity_reason(record, now)
+                or event["event_type"] == REVOKE or record.get("revoked") is True
+                or str(record.get("current_status", "")).upper() not in ACTIVE_STATUSES
+            ):
+                raise AuthorityRegistryError("AUTHORITY_EVENT_NOT_CURRENT")
+            yield now
 
     def resolve_authority(
         self,
