@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.governance
 
 
-def _approval_decision_report(evidence: dict) -> dict[str, object]:
+def _approval_decision_report(evidence: dict) -> str:
     report: dict[str, object] = {
         "decision": evidence.get("decision"),
         "reason": evidence.get("reason"),
@@ -23,7 +23,7 @@ def _approval_decision_report(evidence: dict) -> dict[str, object]:
                   "github_rate_limit_reset", "github_retry_after_seconds"):
         if field in evidence:
             report[field] = evidence[field]
-    return report
+    return json.dumps(report, separators=(",", ":"))
 
 
 def _synthetic_approvals() -> dict:
