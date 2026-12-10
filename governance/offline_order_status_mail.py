@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from html import escape
 from pathlib import Path
 import re
 import sqlite3
@@ -20,6 +21,20 @@ from governance.connector_framework import sha256_payload
 from governance.context_package import ContextDocument, ContextPackageError, inspect_zip
 from governance.mail_draft_review import MailAttachment, MailDraft, bind_mail_draft
 from governance.product_dry_run import DryRunGrant
+
+
+REVIEW_REASON_LABELS = {
+    "ACTION_ALREADY_ATTEMPTED": "This request was already attempted. Inspect the prior outcome.",
+    "ORDER_OBSERVATION_MISSING": "No order observation matches the authorized scope.",
+    "ORDER_OBSERVATION_TIME_MISSING": "The order observation has no valid timestamp.",
+    "ORDER_OBSERVATION_IN_FUTURE": "The order observation is dated in the future.",
+    "ORDER_OBSERVATION_STALE": "The order observation is too old.",
+    "ORDER_OBSERVATION_INVALID": "The order observation has an invalid status or version.",
+    "ORDER_OBSERVATION_CONFLICT": "Current order observations disagree.",
+    "REVIEW_CONTEXT_ARCHIVE_MISSING": "The required review context is missing.",
+    "REVIEW_CONTEXT_DOCUMENT_MISSING": "The required review document is missing.",
+    "TIMEOUT": "The simulated attempt timed out. Acceptance and confirmation are unknown.",
+}
 
 
 class OrderStatus(str, Enum):
@@ -176,6 +191,52 @@ class Result:
             **({"review_release_id": self.review_release_id} if self.review_release_id is not None else {}),
         }
 
+    def render_review_html(self) -> str:
+        """Render a read-only document for the trusted offline review harness."""
+        card = self.review_card()
+        source_fields = (
+            ("Order status", "claim"),
+            ("Source", "source"),
+            ("Source version", "source_version"),
+            ("Observed at", "observed_at"),
+        )
+        source = "".join(
+            f"<dt>{label}</dt><dd>{escape(card.get(key, 'UNKNOWN'))}</dd>"
+            for label, key in source_fields
+        )
+        reason = escape(card["reason"])
+        reason_label = REVIEW_REASON_LABELS.get(card["reason"])
+        if reason_label is not None:
+            reason = f"{escape(reason_label)} <code>{reason}</code>"
+
+        draft = ""
+        if self.prepared is not None:
+            draft = (
+                "<h2>Draft</h2><dl>"
+                f"<dt>To</dt><dd>{escape(card['recipient'])}</dd>"
+                f"<dt>Subject</dt><dd>{escape(self.prepared.draft.subject)}</dd></dl>"
+                f"<pre>{escape(self.prepared.draft.body.decode('utf-8', errors='replace'))}</pre>"
+            )
+        previous = ""
+        if card["previous_outcome"] is not None:
+            previous = f"<p>Previous simulation outcome: {escape(card['previous_outcome'])}</p>"
+
+        return (
+            '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            '<meta http-equiv="Content-Security-Policy" '
+            'content="default-src \'none\'; base-uri \'none\'; form-action \'none\'; sandbox">'
+            '<meta name="referrer" content="no-referrer">'
+            '<title>Governed Mail review</title></head><body><main>'
+            '<h1>Governed Mail review</h1><p>Offline simulation</p>'
+            f"<p>Decision: {escape(card['decision'])}</p><p>Reason: {reason}</p>"
+            f"<h2>Order evidence</h2><dl>{source}</dl>{draft}"
+            "<h2>Send status for this result</h2><dl>"
+            f"<dt>Attempt</dt><dd>{'ATTEMPTED' if card['attempted'] else 'NOT_ATTEMPTED'}</dd>"
+            f"<dt>Acceptance</dt><dd>{escape(card['accepted'])}</dd>"
+            f"<dt>Confirmation</dt><dd>{escape(card['confirmed'])}</dd>"
+            f"</dl>{previous}</main></body></html>"
+        )
 
     def _next_action(self) -> str:
         if self.decision == "PREPARED":
