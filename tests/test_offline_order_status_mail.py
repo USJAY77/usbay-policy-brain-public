@@ -470,6 +470,51 @@ with open(sys.argv[1], "rb") as lock:
         self.assertEqual(card["accepted"], "NOT_ATTEMPTED")
         self.assertEqual(self.rows(), [])
 
+    def test_review_html_shows_source_bound_draft_and_current_send_state(self):
+        prepared = self.prepare()
+        document = prepared.render_review_html()
+        for label, value in (
+            ("Order status", "shipped"),
+            ("Source", "synthetic-orders"),
+            ("Source version", "order-v1"),
+            ("Observed at", self.now.isoformat()),
+            ("Attempt", "NOT_ATTEMPTED"),
+            ("Acceptance", "NOT_ATTEMPTED"),
+            ("Confirmation", "NOT_ATTEMPTED"),
+        ):
+            self.assertIn(f"<dt>{label}</dt><dd>{value}</dd>", document)
+        self.assertIn("Order order-1: shipped.", document)
+        self.assertEqual(self.rows(), [])
+
+    def test_review_html_shows_missing_or_conflicting_evidence_without_a_draft(self):
+        conflicting = replace(self.observation, version="order-v2", status=OrderStatus.DELIVERED)
+        for observations, reason, explanation in (
+            ((), "ORDER_OBSERVATION_MISSING", "No order observation matches the authorized scope."),
+            ((replace(self.observation, observed_at=self.now - timedelta(minutes=2)),),
+             "ORDER_OBSERVATION_STALE", "The order observation is too old."),
+            ((self.observation, conflicting), "ORDER_OBSERVATION_CONFLICT",
+             "Current order observations disagree."),
+        ):
+            with self.subTest(reason=reason):
+                document = self.prepare(observations=observations).render_review_html()
+                self.assertIn(f"{explanation} <code>{reason}</code>", document)
+                self.assertIn("<dt>Source</dt><dd>UNKNOWN</dd>", document)
+                self.assertIn("<dt>Attempt</dt><dd>NOT_ATTEMPTED</dd>", document)
+                self.assertNotIn("<h2>Draft</h2>", document)
+                self.assertNotIn(self.scope.recipient, document)
+
+    def test_review_html_escapes_text_and_separates_acceptance_from_confirmation(self):
+        simulated = self.dispatch(outcome=Simulation.ACCEPTED)
+        injected_text = "<script>alert(1)</script>"
+        escaped_text = "&lt;script&gt;alert(1)&lt;/script&gt;"
+        document = replace(simulated, reason=injected_text).render_review_html()
+        self.assertIn(escaped_text, document)
+        self.assertNotIn(injected_text, document)
+        self.assertIn("default-src 'none'", document)
+        self.assertIn("<dt>Attempt</dt><dd>ATTEMPTED</dd>", document)
+        self.assertIn("<dt>Acceptance</dt><dd>CONFIRMED</dd>", document)
+        self.assertIn("<dt>Confirmation</dt><dd>UNKNOWN</dd>", document)
+
     def test_gm02_tenant_isolation(self):
         foreign_scope = replace(self.scope, tenant="tenant-b")
         foreign = replace(self.observation, scope=foreign_scope, status=OrderStatus.DELIVERED)
@@ -770,11 +815,19 @@ with open(sys.argv[1], "rb") as lock:
     def test_gm13_uncertain_outcome_never_repeats(self):
         result = self.dispatch(outcome=Simulation.TIMEOUT)
         self.assertEqual((result.attempted, result.accepted, result.confirmed), (True, "UNKNOWN", "UNKNOWN"))
+        timeout_html = result.render_review_html()
+        self.assertIn("<dt>Attempt</dt><dd>ATTEMPTED</dd>", timeout_html)
+        self.assertIn("<dt>Acceptance</dt><dd>UNKNOWN</dd>", timeout_html)
+        self.assertIn("<dt>Confirmation</dt><dd>UNKNOWN</dd>", timeout_html)
         blocked = self.dispatch(self.new_workflow())
         self.assertEqual(blocked.reason, "ACTION_ALREADY_ATTEMPTED")
         self.assertEqual(blocked.previous_outcome, Simulation.TIMEOUT)
         self.assertFalse(blocked.attempted)
         self.assertEqual(blocked.review_card()["next_action"], "INSPECT_SIMULATION_EVIDENCE")
+        blocked_html = blocked.render_review_html()
+        self.assertIn("This request was already attempted.", blocked_html)
+        self.assertIn("<dt>Attempt</dt><dd>NOT_ATTEMPTED</dd>", blocked_html)
+        self.assertIn("Previous simulation outcome: TIMEOUT", blocked_html)
         self.assertEqual(self.sql("SELECT accepted_at, confirmed_at FROM simulated_order_mail"), [(None, None)])
 
     def test_gm14_acceptance_without_confirmation(self):
