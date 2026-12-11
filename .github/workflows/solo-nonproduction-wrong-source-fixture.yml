@@ -1,0 +1,14 @@
+name: Solo nonproduction wrong-source fixture
+on:
+  push:
+    branches:
+      - test/solo-nonproduction-guard-29300201
+permissions: {}
+jobs:
+  wrong-source:
+    name: solo-intake-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Complete synthetic check
+        run: echo "Synthetic wrong-source fixture for ruleset 29300201"
