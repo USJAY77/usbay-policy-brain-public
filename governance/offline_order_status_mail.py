@@ -1,26 +1,37 @@
 """Synthetic order-status workflow with an offline-only dispatch simulator.
 
 Requests carry no grants. The trusted local harness supplies observations,
-clock and independently provisioned grant fixtures. Optional package text is
-for review in that harness, and has no role in drafting or dispatch authority.
+clock, and independently provisioned source, render and preview authority.
+Optional package text is for review in that harness, and has no role in drafting
+or dispatch authority.
 No mailbox, provider or delivery adapter exists.
 """
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, closing, nullcontext
-from dataclasses import dataclass, field, replace
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+import hashlib
 from html import escape
 from pathlib import Path
 import re
 import sqlite3
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from governance.connector_framework import sha256_payload
 from governance.context_package import ContextDocument, ContextPackageError, inspect_zip
+from governance.document_contracts import ALLOWED_DOCUMENT_CLASSIFICATIONS
+from governance.durable_authority_registries import (
+    AuthorityRegistryError, DurableAuthorityRegistry, HUMAN_APPROVAL, VALID,
+)
+from governance.hashing import is_sha256_reference, sha256_reference
 from governance.mail_draft_review import MailAttachment, MailDraft, bind_mail_draft
+from governance.order_source_admission import OrderSourceAdmission, OrderSourceEvidenceError
 from governance.product_dry_run import DryRunGrant
+
+if TYPE_CHECKING:
+    from gateway.offline_mail_reviewer import OfflineReviewerIdentity
 
 
 REVIEW_REASON_LABELS = {
@@ -76,6 +87,10 @@ class OrderObservation:
     version: str
     observed_at: datetime | None
     status: OrderStatus
+    classification: str | None = None
+    buyer: str | None = None
+    supplier: str | None = None
+    source_credential: bytes | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -84,6 +99,77 @@ class SourceGrant:
     scope: Scope
     issued_at: datetime
     expires_at: datetime
+
+
+DISCLOSURE_SCHEMA = "usbay.offline_disclosure.v1"
+RENDER_PURPOSE = "render_order_status"
+PREVIEW_PURPOSE = "offline_review_preview_release"
+RENDER_ENVIRONMENT = sha256_reference([DISCLOSURE_SCHEMA, "synthetic-only"])
+RENDER_CLASSIFICATION = "INTERNAL"
+
+
+def render_binding(
+    request: Request, observation: OrderObservation, *, sender: str,
+    source_grant_id: str, policy_hash: str,
+) -> str:
+    """Canonical approval target for one synthetic template and exact source fact."""
+    return sha256_reference({
+        "schema": DISCLOSURE_SCHEMA, "purpose": RENDER_PURPOSE,
+        "template": "order_status.v2", "scope": asdict(request.scope),
+        "action": request.action_id, "message": request.message_id,
+        "message_version": request.message_version, "sender": sender,
+        "source_grant_id": source_grant_id, "source_version": observation.version,
+        "observed_at": observation.observed_at.isoformat(),
+        "status": observation.status.value, "classification": observation.classification,
+        "buyer": observation.buyer, "supplier": observation.supplier, "policy_hash": policy_hash,
+    })
+
+
+@dataclass(frozen=True)
+class OrderStatusDisclosure:
+    """Read-only access to the harness's independently provisioned synthetic approvals."""
+
+    registry_path: Path
+    policy_hash: str
+    evidence_path: Path | None = None
+
+    def hold_render(self, binding: str, scope: Scope, clock: Callable[[], datetime]):
+        return self.hold_approval(binding, scope, scope.requester, RENDER_PURPOSE, clock)
+
+    @contextmanager
+    def hold_approval(
+        self, binding: str, scope: Scope, actor: str, purpose: str, clock: Callable[[], datetime],
+    ):
+        registry = DurableAuthorityRegistry(self.registry_path, evidence_path=self.evidence_path)
+        authority = sha256_reference([DISCLOSURE_SCHEMA, "approval", binding])
+        subject = sha256_reference([DISCLOSURE_SCHEMA, "subject", scope.tenant, actor])
+        resolved = registry.resolve_human_approval(
+            authority, tenant_reference=sha256_reference([DISCLOSURE_SCHEMA, "tenant", scope.tenant]),
+            environment_reference=RENDER_ENVIRONMENT, policy_reference=sha256_reference(scope.policy),
+            policy_hash=self.policy_hash, subject_reference=subject, now=clock(),
+        )
+        if resolved["status"] != VALID:
+            raise AuthorityRegistryError("DISCLOSURE_AUTHORITY_REQUIRED")
+        record = next((
+            item for item in registry.current_authority_records(HUMAN_APPROVAL)
+            if item["authority_reference"] == authority and item["record_hash"] == resolved["record_hash"]
+        ), None)
+        if record is None or (
+            record.get("disclosure_schema") != DISCLOSURE_SCHEMA
+            or record.get("disclosure_purpose") != purpose
+            or record.get("disclosure_binding") != binding
+            or record.get("subject_reference") != subject
+            or record.get("current_status") != "APPROVED"
+            or not record.get("expires_at")
+        ):
+            raise AuthorityRegistryError("DISCLOSURE_AUTHORITY_REQUIRED")
+        expires = datetime.fromisoformat(record["expires_at"].replace("Z", "+00:00"))
+        with registry.hold_current_event(
+            HUMAN_APPROVAL, authority, expected_event_hash=resolved["event_hash"], clock=clock,
+        ) as admitted_at:
+            yield admitted_at, resolved["event_hash"]
+            if clock() >= expires:
+                raise AuthorityRegistryError("DISCLOSURE_AUTHORITY_REQUIRED")
 
 
 @dataclass(frozen=True)
@@ -144,14 +230,18 @@ class SimulationGrant:
 
 @dataclass(frozen=True)
 class PreparedMail:
+    """Trusted harness object. Present content only through a release method."""
+
     scope: Scope
     draft: MailDraft = field(repr=False)
     binding: str
     observation: OrderObservation
     source_grant_id: str
+    render_approval_event: str
+    source_provenance: str
     review_context: ReviewContext | None = None
 
-    def review_card(self) -> dict:
+    def _review_card(self) -> dict:
         return {
             "claim": self.observation.status.value,
             "source": self.scope.source,
@@ -176,11 +266,10 @@ class Result:
     confirmed: str = "NOT_ATTEMPTED"
     previous_outcome: Simulation | None = None
     review_document: ContextDocument | None = field(default=None, repr=False)
-    review_release_id: int | None = None
 
     def review_card(self) -> dict:
         return {
-            **(self.prepared.review_card() if self.prepared is not None else {}),
+            **({"action_binding": self.prepared.binding} if self.prepared is not None else {}),
             "decision": self.decision,
             "reason": self.reason,
             "attempted": self.attempted,
@@ -188,12 +277,14 @@ class Result:
             "confirmed": self.confirmed,
             "previous_outcome": self.previous_outcome.value if self.previous_outcome else None,
             "next_action": self._next_action(),
-            **({"review_release_id": self.review_release_id} if self.review_release_id is not None else {}),
         }
 
     def render_review_html(self) -> str:
-        """Render a read-only document for the trusted offline review harness."""
-        card = self.review_card()
+        """Render only workflow state. Draft presentation requires release_preview."""
+        return self._render_review_html()
+
+    def _render_review_html(self, preview: PreparedMail | None = None) -> str:
+        card = self.review_card() | (preview._review_card() if preview is not None else {})
         source_fields = (
             ("Order status", "claim"),
             ("Source", "source"),
@@ -210,12 +301,12 @@ class Result:
             reason = f"{escape(reason_label)} <code>{reason}</code>"
 
         draft = ""
-        if self.prepared is not None:
+        if preview is not None:
             draft = (
                 "<h2>Draft</h2><dl>"
                 f"<dt>To</dt><dd>{escape(card['recipient'])}</dd>"
-                f"<dt>Subject</dt><dd>{escape(self.prepared.draft.subject)}</dd></dl>"
-                f"<pre>{escape(self.prepared.draft.body.decode('utf-8', errors='replace'))}</pre>"
+                f"<dt>Subject</dt><dd>{escape(preview.draft.subject)}</dd></dl>"
+                f"<pre>{escape(preview.draft.body.decode('utf-8', errors='replace'))}</pre>"
             )
         previous = ""
         if card["previous_outcome"] is not None:
@@ -244,6 +335,33 @@ class Result:
         if self.attempted or self.previous_outcome is not None:
             return "INSPECT_SIMULATION_EVIDENCE"
         return "NO_EXECUTION"
+
+
+@dataclass(frozen=True)
+class PreviewRelease:
+    decision: str
+    reason: str
+    html: bytes | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class DocumentRelease:
+    decision: str
+    reason: str
+    review_document: ContextDocument | None = field(default=None, repr=False)
+    review_release_id: int | None = None
+
+
+def preview_binding(prepared: PreparedMail, reviewer: str, html: bytes, policy_hash: str) -> str:
+    """Exact approval and credential target for one HTML presentation."""
+    scope = prepared.scope
+    return sha256_reference({
+        "schema": DISCLOSURE_SCHEMA, "purpose": PREVIEW_PURPOSE, "tenant": scope.tenant,
+        "reviewer": reviewer, "recipient": scope.recipient, "source": scope.source,
+        "source_version": prepared.observation.version, "classification": prepared.observation.classification,
+        "policy_hash": policy_hash, "action_binding": prepared.binding,
+        "media_type": "text/html; charset=utf-8", "html_sha256": hashlib.sha256(html).hexdigest(),
+    })
 
 
 def _utc_now() -> datetime:
@@ -331,7 +449,14 @@ def _observation_snapshot(observation: object) -> tuple | None:
     if (scope is None or observed is None or type(observation.status) is not OrderStatus
             or type(observation.status.value) is not str):
         return None
-    return (scope, observation.version, observed, observation.status.value)
+    if any(type(value) is not str for value in (observation.classification, observation.buyer, observation.supplier)):
+        return None
+    if observation.source_credential is not None and type(observation.source_credential) is not bytes:
+        return None
+    return (
+        scope, observation.version, observed, observation.status.value,
+        observation.classification, observation.buyer, observation.supplier, observation.source_credential,
+    )
 
 
 def _prepared_snapshot(prepared: object) -> tuple | None:
@@ -342,7 +467,9 @@ def _prepared_snapshot(prepared: object) -> tuple | None:
     draft = _draft_snapshot(prepared.draft)
     observation = _observation_snapshot(prepared.observation)
     if (scope is None or draft is None or observation is None or type(prepared.binding) is not str
-            or type(prepared.source_grant_id) is not str):
+            or type(prepared.source_grant_id) is not str
+            or not is_sha256_reference(prepared.render_approval_event)
+            or not is_sha256_reference(prepared.source_provenance)):
         return None
     review_context = prepared.review_context
     context_snapshot = None
@@ -355,7 +482,8 @@ def _prepared_snapshot(prepared: object) -> tuple | None:
         )
         if any(type(value) is not str for value in context_snapshot):
             return None
-    return (prepared.binding, scope, draft, observation, prepared.source_grant_id, context_snapshot)
+    return (prepared.binding, scope, draft, observation, prepared.source_grant_id,
+            prepared.render_approval_event, prepared.source_provenance, context_snapshot)
 
 
 class OfflineOrderStatusMail:
@@ -364,7 +492,9 @@ class OfflineOrderStatusMail:
         max_age: timedelta, escalation_enabled: bool = False,
         clock: Callable[[], datetime] = _utc_now,
         review_context_grant: ReviewContextGrant | None = None,
-        reviewer_session: Callable[[str, datetime], ReviewerSession | None] | None = None,
+        disclosure: OrderStatusDisclosure | None = None,
+        review_identity: OfflineReviewerIdentity | None = None,
+        source_admission: OrderSourceAdmission | None = None,
     ):
         if (not _synthetic_address(sender) or not _identifier(source_grant.grant_id)
                 or max_age <= timedelta(0) or type(escalation_enabled) is not bool):
@@ -376,7 +506,9 @@ class OfflineOrderStatusMail:
         self.escalation_enabled = escalation_enabled
         self.clock = clock
         self.review_context_grant = review_context_grant
-        self._reviewer_session = reviewer_session
+        self._disclosure = disclosure
+        self._review_identity = review_identity
+        self._source_admission = source_admission
 
     @staticmethod
     def initialize(database: Path) -> None:
@@ -393,6 +525,13 @@ class OfflineOrderStatusMail:
                 INSERT INTO simulation_control VALUES (1, 0);
                 CREATE TABLE simulation_revocations (
                     grant_hash TEXT PRIMARY KEY NOT NULL
+                );
+                CREATE TABLE preview_releases (
+                    release_key TEXT PRIMARY KEY NOT NULL,
+                    preview_binding TEXT NOT NULL,
+                    approval_event TEXT NOT NULL,
+                    session_hash TEXT NOT NULL,
+                    admitted_at TEXT NOT NULL
                 );
                 CREATE TABLE simulated_order_mail (
                     attempt_hash TEXT PRIMARY KEY NOT NULL,
@@ -423,13 +562,20 @@ class OfflineOrderStatusMail:
         *,
         session: ReviewerSession | None = None,
     ) -> Result:
+        if type(request) is not Request or _scope_snapshot(request.scope) is None:
+            reason = "REVIEW_CONTEXT_GRANT_INVALID" if self.review_context_grant else "SOURCE_SCOPE_INVALID"
+            return Result("DENY", reason)
+        if type(observations) is not tuple or any(
+            type(item) is not OrderObservation or _scope_snapshot(item.scope) is None for item in observations
+        ):
+            return self._unknown("ORDER_OBSERVATION_INVALID")
         grant = self.source_grant
         scope = request.scope
         identifiers = (
             scope.tenant, scope.requester, scope.agent, scope.mailbox, scope.order,
             scope.source, scope.policy, request.action_id, request.message_id, request.message_version,
         )
-        if (scope != grant.scope or not all(map(_identifier, identifiers))
+        if (scope != grant.scope or not all(type(value) is str and _identifier(value) for value in identifiers)
                 or not _synthetic_address(scope.recipient)
                 or not _valid_window(grant.issued_at, grant.expires_at, now)
                 or self._revoked(db, grant.grant_id)):
@@ -442,14 +588,50 @@ class OfflineOrderStatusMail:
             return self._unknown("ORDER_OBSERVATION_TIME_MISSING")
         if any(item.observed_at > now for item in matches):
             return self._unknown("ORDER_OBSERVATION_IN_FUTURE")
-        fresh = [item for item in matches if now - item.observed_at <= self.max_age]
-        if not fresh:
+        if any(now - item.observed_at > self.max_age for item in matches):
             return self._unknown("ORDER_OBSERVATION_STALE")
-        if any(not isinstance(item.status, OrderStatus) or not _identifier(item.version) for item in fresh):
+        if any(type(item.status) is not OrderStatus or type(item.version) is not str
+               or not _identifier(item.version) for item in matches):
             return self._unknown("ORDER_OBSERVATION_INVALID")
-        if len({item.status for item in fresh}) != 1:
+        if any(
+            type(item.classification) is not str
+            or item.classification not in ALLOWED_DOCUMENT_CLASSIFICATIONS
+            or item.classification != RENDER_CLASSIFICATION
+            or type(item.buyer) is not str or not _synthetic_address(item.buyer)
+            or type(item.supplier) is not str or not _synthetic_address(item.supplier)
+            for item in matches
+        ):
+            return Result("DENY", "ORDER_DISCLOSURE_CLASSIFICATION_OR_PARTY_INVALID")
+        snapshots = {_observation_snapshot(item) for item in matches}
+        if None in snapshots:
+            return self._unknown("ORDER_OBSERVATION_INVALID")
+        if len(snapshots) != 1:
             return self._unknown("ORDER_OBSERVATION_CONFLICT")
-        observation = max(fresh, key=lambda item: (item.observed_at, item.version))
+        observation = matches[0]
+        if (observation.buyer != scope.recipient or observation.supplier != self.sender
+                or observation.buyer == observation.supplier):
+            return Result("DENY", "ORDER_DISCLOSURE_PARTY_MISMATCH")
+        try:
+            with self._hold_source(observation) as provenance:
+                return self._prepare_verified(
+                    request, observation, now, db, review_context_archive, session, provenance,
+                )
+        except OrderSourceEvidenceError:
+            return Result("DENY", "SOURCE_OBSERVATION_UNVERIFIED")
+
+    def _hold_source(self, observation: OrderObservation):
+        source = self._source_admission
+        if type(source) is not OrderSourceAdmission:
+            raise OrderSourceEvidenceError
+        return source.hold_current(observation, self.clock, max_age=self.max_age)
+
+    def _prepare_verified(
+        self, request: Request, observation: OrderObservation, now: datetime,
+        db: sqlite3.Connection, review_context_archive: bytes | None,
+        session: ReviewerSession | None, provenance: str,
+    ) -> Result:
+        scope = request.scope
+        grant = self.source_grant
         review_context = None
         document = None
         context_grant = self.review_context_grant
@@ -495,63 +677,201 @@ class OfflineOrderStatusMail:
                 context_grant.reviewer,
             )
 
-        draft = MailDraft(
-            scope.mailbox, request.message_id, request.message_version, self.sender,
-            (scope.recipient,), (), (), "Order status",
-            f"Order {scope.order}: {observation.status.value}.\n".encode(),
+        disclosure = self._disclosure
+        if type(disclosure) is not OrderStatusDisclosure or not is_sha256_reference(disclosure.policy_hash):
+            return Result("DENY", "DISCLOSURE_AUTHORITY_REQUIRED")
+        fact_binding = render_binding(
+            request, observation, sender=self.sender, source_grant_id=grant.grant_id,
+            policy_hash=disclosure.policy_hash,
         )
-        bound = bind_mail_draft(
-            draft, action_id=request.action_id, actor=scope.requester, agent=scope.agent,
-            tenant=scope.tenant, policy_version=scope.policy,
-        )
-        binding = sha256_payload({
-            "purpose": "offline_order_status_simulation",
-            "mail_review_binding": bound.binding,
-            "source": scope.source,
-            "source_version": observation.version,
-            "observed_at": observation.observed_at.isoformat(),
-            "source_grant_id": grant.grant_id,
-            **({"review_context": {
-                **review_context.evidence(), "reviewer": review_context.reviewer,
-            }} if review_context else {}),
-        })
+        try:
+            with disclosure.hold_render(fact_binding, scope, self.clock) as (admitted_at, event_hash):
+                if not self._render_current(observation, admitted_at):
+                    return Result("DENY", "ORDER_DISCLOSURE_STALE")
+                draft = MailDraft(
+                    scope.mailbox, request.message_id, request.message_version, self.sender,
+                    (scope.recipient,), (), (), "Order status",
+                    f"Order {scope.order}: {observation.status.value}.\n".encode(),
+                )
+                bound = bind_mail_draft(
+                    draft, action_id=request.action_id, actor=scope.requester, agent=scope.agent,
+                    tenant=scope.tenant, policy_version=scope.policy,
+                )
+                binding = sha256_payload({
+                    "purpose": "offline_order_status_simulation",
+                    "mail_review_binding": bound.binding,
+                    "render_binding": fact_binding,
+                    "render_approval_event": event_hash,
+                    "source_provenance": provenance,
+                    **({"review_context": {
+                        **review_context.evidence(), "reviewer": review_context.reviewer,
+                    }} if review_context else {}),
+                })
+                if not self._render_current(observation, self.clock()):
+                    return Result("DENY", "ORDER_DISCLOSURE_STALE")
+        except (AuthorityRegistryError, ValueError, OSError):
+            return Result("DENY", "DISCLOSURE_AUTHORITY_REQUIRED")
         return Result(
             "PREPARED", "ORDER_STATUS_BOUND",
-            PreparedMail(scope, draft, binding, observation, grant.grant_id, review_context),
+            PreparedMail(scope, draft, binding, observation, grant.grant_id, event_hash, provenance, review_context),
             review_document=document if session is not None else None,
+        )
+
+    def _render_current(self, observation: OrderObservation, now: datetime) -> bool:
+        grant = self.source_grant
+        return (
+            _datetime_snapshot(now) is not None
+            and _valid_window(grant.issued_at, grant.expires_at, now)
+            and timedelta(0) <= now - observation.observed_at <= self.max_age
         )
 
     def prepare(
         self, request: Request, observations: tuple[OrderObservation, ...],
         *, review_context_archive: bytes | None = None,
     ) -> Result:
-        """Read the synthetic observations and any separately granted review document."""
+        """Prepare an internal candidate from the trusted harness's current observations."""
         try:
             with closing(self._connect()) as db:
-                db.execute("BEGIN")
+                # Match the dispatch lock order and pin local source revocation
+                # state through assembly of the governed draft.
+                db.execute("BEGIN IMMEDIATE")
                 return self._prepare(request, observations, self.clock(), db, review_context_archive)
         except sqlite3.Error:
             return Result("DENY", "SIMULATION_STATE_UNAVAILABLE")
 
+    def release_preview(
+        self, request: Request, observations: tuple[OrderObservation, ...],
+        candidate: PreparedMail, *, reviewer: str, credential: bytes,
+        review_context_archive: bytes | None = None,
+    ) -> PreviewRelease:
+        """Release one exact HTML draft to its authenticated local reviewer."""
+        from gateway.offline_mail_reviewer import OfflineReviewerIdentity
+        from gateway.request_identity import RequestIdentityError
+        from gateway.request_identity_replay_store import RequestIdentityReplayStoreError
+        from security.request_signing import RequestSignatureError
+
+        identity = self._review_identity
+        disclosure = self._disclosure
+        snapshot = _prepared_snapshot(candidate)
+        if (type(identity) is not OfflineReviewerIdentity or type(reviewer) is not str
+                or not _identifier(reviewer) or type(credential) is not bytes):
+            return PreviewRelease("DENY", "PREVIEW_REVIEWER_INVALID")
+        if snapshot is None or type(disclosure) is not OrderStatusDisclosure:
+            return PreviewRelease("DENY", "PREVIEW_CANDIDATE_INVALID")
+        try:
+            with closing(self._connect()) as db:
+                db.execute("PRAGMA synchronous = FULL")
+                db.execute("BEGIN IMMEDIATE")
+                current = self._prepare(request, observations, self.clock(), db, review_context_archive)
+                prepared = current.prepared
+                if prepared is None or _prepared_snapshot(prepared) != snapshot:
+                    return PreviewRelease("DENY", "PREVIEW_CANDIDATE_CHANGED")
+                scope = prepared.scope
+                if (reviewer in (scope.requester, scope.agent)
+                        or (prepared.review_context is not None and reviewer != prepared.review_context.reviewer)):
+                    return PreviewRelease("DENY", "PREVIEW_REVIEWER_INVALID")
+                html = current._render_review_html(prepared).encode("utf-8")
+                binding = preview_binding(prepared, reviewer, html, disclosure.policy_hash)
+                facts = render_binding(
+                    request, prepared.observation, sender=self.sender,
+                    source_grant_id=prepared.source_grant_id, policy_hash=disclosure.policy_hash,
+                )
+                with (
+                    self._hold_source(prepared.observation) as source_provenance,
+                    disclosure.hold_render(facts, scope, self.clock) as (_, render_event),
+                    disclosure.hold_approval(binding, scope, reviewer, PREVIEW_PURPOSE, self.clock)
+                    as (_, approval_event),
+                ):
+                    if (render_event != prepared.render_approval_event
+                            or source_provenance != prepared.source_provenance):
+                        return PreviewRelease("DENY", "PREVIEW_CANDIDATE_CHANGED")
+                    session = identity.authenticate_preview(credential, binding, self.clock())
+                    if (session is None or session.tenant != scope.tenant or session.reviewer != reviewer
+                            or session.release_guard is None):
+                        return PreviewRelease("DENY", "PREVIEW_REVIEWER_INVALID")
+                    with session.release_guard(self.clock) as admitted_at:
+                        if not self._review_release_current(db, prepared, session, admitted_at):
+                            return PreviewRelease("DENY", "PREVIEW_AUTHORITY_CHANGED")
+                        release_key = sha256_reference([
+                            DISCLOSURE_SCHEMA, PREVIEW_PURPOSE, scope.tenant,
+                            request.action_id, reviewer, hashlib.sha256(html).hexdigest(),
+                        ])
+                        row = (
+                            binding, approval_event, sha256_payload(session.session_id),
+                            admitted_at.isoformat(),
+                        )
+                        inserted = db.execute(
+                            """INSERT INTO preview_releases (
+                                   release_key, preview_binding, approval_event, session_hash, admitted_at
+                               ) VALUES (?, ?, ?, ?, ?) ON CONFLICT(release_key) DO NOTHING""",
+                            (release_key, *row),
+                        )
+                        if inserted.rowcount != 1:
+                            saved = db.execute(
+                                "SELECT 1 FROM preview_releases WHERE release_key = ?", (release_key,),
+                            ).fetchone()
+                            reason = "PREVIEW_ALREADY_ADMITTED" if saved else "PREVIEW_AUDIT_UNAVAILABLE"
+                            return PreviewRelease("DENY", reason)
+                        db.commit()
+                        # Re-pin local revocations after the audit commit. Keep
+                        # all guards through the final checks and local handoff.
+                        db.execute("BEGIN IMMEDIATE")
+                        saved = db.execute(
+                            """SELECT preview_binding, approval_event, session_hash, admitted_at
+                               FROM preview_releases WHERE release_key = ?""", (release_key,),
+                        ).fetchone()
+                        if saved != row:
+                            return PreviewRelease("DENY", "PREVIEW_AUDIT_UNAVAILABLE")
+                        if not self._review_release_current(db, prepared, session, self.clock()):
+                            return PreviewRelease("DENY", "PREVIEW_AUTHORITY_CHANGED")
+                        released = PreviewRelease("RELEASED", "PREVIEW_ADMITTED", html)
+                return released
+        except sqlite3.Error:
+            return PreviewRelease("DENY", "PREVIEW_AUDIT_UNAVAILABLE")
+        except OrderSourceEvidenceError:
+            return PreviewRelease("DENY", "PREVIEW_AUTHORITY_CHANGED")
+        except (RequestIdentityError, RequestIdentityReplayStoreError, RequestSignatureError):
+            return PreviewRelease("DENY", "PREVIEW_REVIEWER_INVALID")
+        except (AuthorityRegistryError, ReviewerAuthorityChanged, ValueError, OSError):
+            return PreviewRelease("DENY", "PREVIEW_AUTHORITY_CHANGED")
+
+    def _review_release_current(
+        self, db: sqlite3.Connection, prepared: PreparedMail, session: ReviewerSession, now: datetime,
+    ) -> bool:
+        if (not self._render_current(prepared.observation, now)
+                or not _valid_window(session.issued_at, session.expires_at, now)
+                or self._revoked(db, prepared.source_grant_id) or self._revoked(db, session.session_id)):
+            return False
+        context = self.review_context_grant
+        return context is None or (
+            _valid_window(context.issued_at, context.expires_at, now)
+            and not self._revoked(db, context.grant_id)
+        )
+
     def read_review_document(
         self, request: Request, observations: tuple[OrderObservation, ...],
-        candidate: PreparedMail, *, review_context_archive: bytes,
-    ) -> Result:
-        """Commit a release admission before returning text to the reviewer."""
+        candidate: PreparedMail, *, review_context_archive: bytes, credential: bytes,
+    ) -> DocumentRelease:
+        """Release only the selected context document to its signed reviewer."""
+        from gateway.offline_mail_reviewer import OfflineReviewerIdentity
+        from gateway.request_identity import RequestIdentityError
+        from gateway.request_identity_replay_store import RequestIdentityReplayStoreError
+        from security.request_signing import RequestSignatureError
+
         candidate_snapshot = _prepared_snapshot(candidate)
         if candidate_snapshot is None:
-            return Result("DENY", "REVIEWED_ACTION_CHANGED")
+            return DocumentRelease("DENY", "REVIEWED_ACTION_CHANGED")
         candidate_binding, *_ = candidate_snapshot
+        identity = self._review_identity
+        disclosure = self._disclosure
+        if type(identity) is not OfflineReviewerIdentity or type(credential) is not bytes:
+            return DocumentRelease("DENY", "REVIEWER_SESSION_UNAVAILABLE")
+        if type(disclosure) is not OrderStatusDisclosure:
+            return DocumentRelease("DENY", "DISCLOSURE_AUTHORITY_REQUIRED")
         try:
-            session = (
-                self._reviewer_session(candidate_binding, self.clock())
-                if self._reviewer_session is not None else None
-            )
-        except Exception:
-            return Result("DENY", "REVIEWER_SESSION_UNAVAILABLE")
-        if not isinstance(session, ReviewerSession):
-            return Result("DENY", "REVIEWER_SESSION_UNAVAILABLE")
-        try:
+            session = identity.authenticate_document(credential, candidate_binding, self.clock())
+            if session is None or session.release_guard is None:
+                return DocumentRelease("DENY", "REVIEWER_SESSION_UNAVAILABLE")
             with closing(self._connect()) as db:
                 db.execute("PRAGMA synchronous = FULL")
                 db.execute("BEGIN IMMEDIATE")
@@ -560,38 +880,46 @@ class OfflineOrderStatusMail:
                     request, observations, now, db, review_context_archive,
                     session=session,
                 )
-                if current.prepared is None:
-                    return current
-                prepared_snapshot = _prepared_snapshot(current.prepared)
-                if prepared_snapshot is None or candidate_snapshot != prepared_snapshot:
-                    return Result("DENY", "REVIEWED_ACTION_CHANGED")
-                context = current.prepared.review_context
-                if context is None or current.review_document is None:
-                    return Result("DENY", "REVIEW_DOCUMENT_UNAVAILABLE")
-                guard = (
-                    session.release_guard(self.clock) if session.release_guard is not None
-                    else nullcontext(self.clock())
+                prepared = current.prepared
+                if prepared is None:
+                    return DocumentRelease(current.decision, current.reason)
+                if _prepared_snapshot(prepared) != candidate_snapshot:
+                    return DocumentRelease("DENY", "REVIEWED_ACTION_CHANGED")
+                context = prepared.review_context
+                document = current.review_document
+                if context is None or document is None:
+                    return DocumentRelease("DENY", "REVIEW_DOCUMENT_UNAVAILABLE")
+                facts = render_binding(
+                    request, prepared.observation, sender=self.sender,
+                    source_grant_id=prepared.source_grant_id, policy_hash=disclosure.policy_hash,
                 )
-                with guard as admitted_at:
-                    if not _valid_window(session.issued_at, session.expires_at, admitted_at):
-                        return Result("DENY", "REVIEWER_SESSION_INVALID")
-                    context_grant = self.review_context_grant
-                    source_grant = self.source_grant
-                    if (
-                        context_grant is None
-                        or not _valid_window(context_grant.issued_at, context_grant.expires_at, admitted_at)
-                        or not _valid_window(source_grant.issued_at, source_grant.expires_at, admitted_at)
-                    ):
-                        return Result("DENY", "REVIEW_RELEASE_GRANT_EXPIRED")
-                    release_id = self._record_review_release(
-                        db, current.prepared, context, session, admitted_at,
-                    )
+                with (
+                    self._hold_source(prepared.observation) as source_provenance,
+                    disclosure.hold_render(facts, prepared.scope, self.clock) as (_, render_event),
+                    session.release_guard(self.clock) as admitted_at,
+                ):
+                    if (render_event != prepared.render_approval_event
+                            or source_provenance != prepared.source_provenance
+                            or not self._review_release_current(db, prepared, session, admitted_at)):
+                        return DocumentRelease("DENY", "REVIEWER_AUTHORITY_CHANGED")
+                    release_id = self._record_review_release(db, prepared, context, session, admitted_at)
                     db.commit()
-        except ReviewerAuthorityChanged:
-            return Result("DENY", "REVIEWER_AUTHORITY_CHANGED")
+                    db.execute("BEGIN IMMEDIATE")
+                    audit = db.execute(
+                        """SELECT action_binding, session_hash, document_sha256
+                           FROM review_document_releases WHERE id = ?""", (release_id,),
+                    ).fetchone()
+                    if audit != (prepared.binding, sha256_payload([session.tenant, session.session_id]), document.sha256):
+                        return DocumentRelease("DENY", "REVIEW_RELEASE_AUDIT_UNAVAILABLE")
+                    if not self._review_release_current(db, prepared, session, self.clock()):
+                        return DocumentRelease("DENY", "REVIEWER_AUTHORITY_CHANGED")
+                return DocumentRelease("RELEASED", "REVIEW_DOCUMENT_ADMITTED", document, release_id)
+        except (RequestIdentityError, RequestIdentityReplayStoreError, RequestSignatureError):
+            return DocumentRelease("DENY", "REVIEWER_SESSION_UNAVAILABLE")
+        except (AuthorityRegistryError, OrderSourceEvidenceError, ReviewerAuthorityChanged, ValueError, OSError):
+            return DocumentRelease("DENY", "REVIEWER_AUTHORITY_CHANGED")
         except sqlite3.Error:
-            return Result("DENY", "REVIEW_RELEASE_AUDIT_UNAVAILABLE")
-        return replace(current, review_release_id=release_id)
+            return DocumentRelease("DENY", "REVIEW_RELEASE_AUDIT_UNAVAILABLE")
 
     @staticmethod
     def _record_review_release(
@@ -641,11 +969,11 @@ class OfflineOrderStatusMail:
         outcome: Simulation,
         review_context_archive: bytes | None = None,
     ) -> Result:
-        """Dispatch a synthetic fixture from the trusted offline harness."""
+        """Simulate an attempt using separate trusted review and execution fixtures."""
         if not isinstance(outcome, Simulation):
             return Result("DENY", "SIMULATION_OUTCOME_INVALID")
         try:
-            with closing(self._connect()) as db, db:
+            with closing(self._connect()) as db, ExitStack() as source_guard, db:
                 db.execute("BEGIN IMMEDIATE")
                 now = self.clock()
                 if db.execute("SELECT stopped FROM simulation_control WHERE id = 1").fetchone() != (0,):
@@ -674,6 +1002,8 @@ class OfflineOrderStatusMail:
                         or not _valid_window(grant.issued_at, grant.expires_at, now)
                         or self._revoked(db, grant.grant_id)):
                     return Result("DENY", "SIMULATION_GRANT_INVALID")
+                if source_guard.enter_context(self._hold_source(canonical.observation)) != canonical.source_provenance:
+                    return Result("DENY", "SOURCE_OBSERVATION_UNVERIFIED")
                 attempt = sha256_payload([request.scope.tenant, request.action_id])
                 saved = db.execute(
                     """INSERT INTO simulated_order_mail (
@@ -683,7 +1013,7 @@ class OfflineOrderStatusMail:
                        ON CONFLICT(attempt_hash) DO NOTHING""",
                     (attempt, canonical.binding, sha256_payload([
                         canonical.scope.source, canonical.observation.version,
-                        canonical.observation.observed_at.isoformat(),
+                        canonical.observation.observed_at.isoformat(), canonical.source_provenance,
                     ]), sha256_payload(canonical.source_grant_id), sha256_payload(grant.grant_id),
                      sha256_payload(canonical.scope.policy), now.isoformat(),
                      None if outcome is Simulation.TIMEOUT else now.isoformat(),
@@ -703,5 +1033,7 @@ class OfflineOrderStatusMail:
                 accepted="UNKNOWN" if outcome is Simulation.TIMEOUT else "CONFIRMED",
                 confirmed="CONFIRMED" if outcome is Simulation.CONFIRMED else "UNKNOWN",
             )
+        except OrderSourceEvidenceError:
+            return Result("DENY", "SOURCE_OBSERVATION_UNVERIFIED")
         except (sqlite3.Error, ValueError):
             return Result("DENY", "SIMULATION_AUDIT_UNAVAILABLE")

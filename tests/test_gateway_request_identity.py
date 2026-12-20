@@ -406,14 +406,17 @@ def _authenticated_worker_context(
     )
 
 
-def _reserve_worker(path: str, auth_args: tuple[str, str, str, str, str], start, queue) -> None:
+def _reserve_worker(path: str, auth_args: tuple[str, str, str, str, str], start, queue, store_id=None) -> None:
     start.wait()
     context = _authenticated_worker_context(*auth_args)
-    result = RequestIdentityReplayStore(path, timeout_seconds=2.0).reserve(context, reserved_at=NOW)
+    result = RequestIdentityReplayStore(path, timeout_seconds=2.0, expected_store_id=store_id).reserve(
+        context, reserved_at=NOW,
+    )
     queue.put(result.status)
 
 
-def test_replay_store_is_cross_process_safe(tmp_path: Path) -> None:
+@pytest.mark.parametrize("provisioned", (False, True), ids=("legacy", "provisioned"))
+def test_replay_store_is_cross_process_safe(tmp_path: Path, provisioned: bool) -> None:
     material = _setup(tmp_path / "identity")
     auth_args = (
         json.dumps(material["signed"]),
@@ -425,8 +428,10 @@ def test_replay_store_is_cross_process_safe(tmp_path: Path) -> None:
     context = multiprocessing.get_context("spawn")
     start = context.Event()
     queue = context.Queue()
+    path = tmp_path / "parallel.db"
+    store_id = RequestIdentityReplayStore.provision(path) if provisioned else None
     processes = [
-        context.Process(target=_reserve_worker, args=(str(tmp_path / "parallel.db"), auth_args, start, queue))
+        context.Process(target=_reserve_worker, args=(str(path), auth_args, start, queue, store_id))
         for _ in range(4)
     ]
     for process in processes:
@@ -440,11 +445,15 @@ def test_replay_store_is_cross_process_safe(tmp_path: Path) -> None:
     assert results.count(REPLAY) == 3
 
 
-def test_separate_process_observes_committed_reservation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("provisioned", (False, True), ids=("legacy", "provisioned"))
+def test_separate_process_observes_committed_reservation(tmp_path: Path, provisioned: bool) -> None:
     material = _setup(tmp_path / "identity")
     context = _authenticate(material)
     path = tmp_path / "restart.db"
-    assert RequestIdentityReplayStore(path).reserve(context, reserved_at=NOW).status == RESERVED
+    store_id = RequestIdentityReplayStore.provision(path) if provisioned else None
+    assert RequestIdentityReplayStore(path, expected_store_id=store_id).reserve(
+        context, reserved_at=NOW,
+    ).status == RESERVED
     auth_args = (
         json.dumps(material["signed"]),
         json.dumps(material["body"]),
@@ -455,7 +464,7 @@ def test_separate_process_observes_committed_reservation(tmp_path: Path) -> None
     process_context = multiprocessing.get_context("spawn")
     start = process_context.Event()
     queue = process_context.Queue()
-    process = process_context.Process(target=_reserve_worker, args=(str(path), auth_args, start, queue))
+    process = process_context.Process(target=_reserve_worker, args=(str(path), auth_args, start, queue, store_id))
     process.start()
     start.set()
     assert queue.get(timeout=10) == REPLAY
@@ -468,14 +477,91 @@ class _FailAfterFirstInsertStore(RequestIdentityReplayStore):
         raise sqlite3.OperationalError("synthetic interruption")
 
 
-def test_failure_between_inserts_rolls_back_and_reopen_has_no_partial_reservation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("provisioned", (False, True), ids=("legacy", "provisioned"))
+def test_failure_between_inserts_rolls_back_and_reopen_has_no_partial_reservation(
+    tmp_path: Path, provisioned: bool,
+) -> None:
     material = _setup(tmp_path / "identity")
     context = _authenticate(material)
     path = tmp_path / "rollback.db"
+    store_id = RequestIdentityReplayStore.provision(path) if provisioned else None
     with pytest.raises(RequestIdentityReplayStoreError, match="REPLAY_STORE_UNAVAILABLE"):
-        _FailAfterFirstInsertStore(path).reserve(context, reserved_at=NOW)
-    assert RequestIdentityReplayStore(path).reserve(context, reserved_at=NOW).status == RESERVED
-    assert RequestIdentityReplayStore(path).reserve(context, reserved_at=NOW).status == REPLAY
+        _FailAfterFirstInsertStore(path, expected_store_id=store_id).reserve(context, reserved_at=NOW)
+    reopened = RequestIdentityReplayStore(path, expected_store_id=store_id)
+    assert reopened.reserve(context, reserved_at=NOW).status == RESERVED
+    assert reopened.reserve(context, reserved_at=NOW).status == REPLAY
+
+
+def test_provisioned_replay_store_denies_missing_state_and_valid_replacement(tmp_path: Path) -> None:
+    context = _authenticate(_setup(tmp_path / "identity"))
+    path = tmp_path / "replay.db"
+    store_id = RequestIdentityReplayStore.provision(path)
+    store = RequestIdentityReplayStore(path, expected_store_id=store_id)
+    assert store.reserve(context, reserved_at=NOW).status == RESERVED
+    saved = path.read_bytes()
+    with pytest.raises(RequestIdentityReplayStoreError):
+        RequestIdentityReplayStore.provision(path)
+    assert path.read_bytes() == saved
+
+    path.unlink()
+    with pytest.raises(RequestIdentityReplayStoreError, match="REPLAY_STORE_UNAVAILABLE"):
+        store.reserve(context, reserved_at=NOW)
+    assert not path.exists()
+    missing_parent = RequestIdentityReplayStore(tmp_path / "absent" / "replay.db", expected_store_id=store_id)
+    with pytest.raises(RequestIdentityReplayStoreError, match="REPLAY_STORE_UNAVAILABLE"):
+        missing_parent.reserve(context, reserved_at=NOW)
+    assert not missing_parent.path.parent.exists()
+
+    assert RequestIdentityReplayStore.provision(path) != store_id
+    with pytest.raises(RequestIdentityReplayStoreError, match="REPLAY_STORE_INVALID"):
+        store.reserve(context, reserved_at=NOW)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM request_identity_replay").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("damage", (
+    "DELETE FROM request_identity_replay WHERE scope = 'nonce'",
+    "DELETE FROM request_identity_replay_metadata",
+    "DROP TABLE request_identity_replay",
+    "CREATE TRIGGER ignore_reservation BEFORE INSERT ON request_identity_replay BEGIN SELECT RAISE(IGNORE); END",
+), ids=("partial-reservation", "missing-metadata", "missing-schema", "unexpected-trigger"))
+def test_provisioned_replay_store_withholds_without_repairing_corrupt_state(
+    tmp_path: Path, damage: str,
+) -> None:
+    context = _authenticate(_setup(tmp_path / "identity"))
+    path = tmp_path / "replay.db"
+    store_id = RequestIdentityReplayStore.provision(path)
+    store = RequestIdentityReplayStore(path, expected_store_id=store_id)
+    assert store.reserve(context, reserved_at=NOW).status == RESERVED
+    with sqlite3.connect(path) as connection:
+        connection.execute(damage)
+    damaged = path.read_bytes()
+    with pytest.raises(RequestIdentityReplayStoreError, match="REPLAY_STORE_INVALID"):
+        store.reserve(context, reserved_at=NOW)
+    assert path.read_bytes() == damaged
+
+
+def test_provisioned_replay_store_denies_lost_commit_ack_and_retains_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _authenticate(_setup(tmp_path / "identity"))
+    path = tmp_path / "replay.db"
+    store_id = RequestIdentityReplayStore.provision(path)
+    connect = sqlite3.connect
+
+    class LostAcknowledgement(sqlite3.Connection):
+        def commit(self):
+            super().commit()
+            raise sqlite3.OperationalError("synthetic replay commit acknowledgement lost")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(
+            *args, **kwargs, factory=LostAcknowledgement,
+        ))
+        with pytest.raises(RequestIdentityReplayStoreError, match="REPLAY_STORE_UNAVAILABLE"):
+            RequestIdentityReplayStore(path, expected_store_id=store_id).reserve(context, reserved_at=NOW)
+    reopened = RequestIdentityReplayStore(path, expected_store_id=store_id)
+    assert reopened.reserve(context, reserved_at=NOW).status == REPLAY
 
 
 def test_replay_store_corrupt_and_locked_storage_fail_closed(tmp_path: Path) -> None:
