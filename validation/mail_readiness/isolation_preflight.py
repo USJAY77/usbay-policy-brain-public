@@ -15,12 +15,19 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from execution_boundary import executable_binding, runtime_binding_pass, fresh_exec_gate_pass, runtime_alias_target
 from result_contract import controls_pass, failure_summary, namespace_launch_prefix, namespace_mapping_args, supported_unshare_version, namespace_identity_pass, fresh_identity_pass
+from result_contract import bounded_namespace_failures, namespace_identity_failures
 from offline_mail_contract import stage_source, canonical, result_pass, result_structure_pass, bounded_result
 
 PYTHON = str(Path(sys.executable).resolve())
 GIT = '/usr/bin/git'
 SETUP_STAGE = 'NAMESPACE_LAUNCH'
 CONTROLLER_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+class NamespaceIdentityError(RuntimeError):
+    def __init__(self, message, codes):
+        super().__init__(message)
+        self.codes = bounded_namespace_failures(codes)
 
 def kernel_restrictions(loader):
     libc = ctypes.CDLL(None, use_errno=True)
@@ -71,10 +78,10 @@ def inside(temporary, host_uid, host_gid, offline_mail=False, expected_head=None
     global SETUP_STAGE
     SETUP_STAGE = 'NAMESPACE_IDENTITY'
     if any(type(value) is not int or not 1 <= value <= 2147483647 for value in (host_uid, host_gid)):
-        raise RuntimeError('CI_OWNER_ID_INVALID')
+        raise NamespaceIdentityError('CI_OWNER_ID_INVALID', ['CI_OWNER_ID_INVALID'])
     # Supplementary groups were cleared before unshare; the fixed mapping guard must deny setgroups before gid_map.
     if os.getgroups():
-        raise RuntimeError('SUPPLEMENTARY_GROUPS_NOT_EMPTY')
+        raise NamespaceIdentityError('SUPPLEMENTARY_GROUPS_NOT_EMPTY', ['SUPPLEMENTARY_GROUPS_NOT_EMPTY'])
     os.setresgid(0, 0, 0)
     identity = {
         'uids': list(os.getresuid()), 'gids': list(os.getresgid()), 'groups': os.getgroups(),
@@ -83,7 +90,9 @@ def inside(temporary, host_uid, host_gid, offline_mail=False, expected_head=None
         'setgroups_denied': Path('/proc/self/setgroups').read_text().strip() == 'deny',
     }
     if not namespace_identity_pass(identity, host_uid, host_gid):
-        raise RuntimeError('NAMESPACE_IDENTITY_MISMATCH')
+        raise NamespaceIdentityError('NAMESPACE_IDENTITY_MISMATCH',
+                                     namespace_identity_failures(identity, host_uid, host_gid)
+                                     or ['IDENTITY_INVARIANT_UNKNOWN'])
     SETUP_STAGE = 'SOURCE_OWNER_BINDING'
     base = Path(temporary).resolve(strict=True)
     if base.stat().st_uid != os.geteuid() or base.stat().st_gid != os.getegid() or os.geteuid() != 0:
@@ -257,7 +266,10 @@ def main():
             inside(args.inside, args.inside_host_uid, args.inside_host_gid, args.offline_mail, args.expected_head, args.runtime_artifacts, args.dependency_binding)
             return 0
         except BaseException as error:
-            print(json.dumps({'stage':SETUP_STAGE, 'error': type(error).__name__, 'errno': getattr(error, 'errno', None)}))
+            failure = {'stage':SETUP_STAGE, 'error': type(error).__name__, 'errno': getattr(error, 'errno', None)}
+            if type(error) is NamespaceIdentityError and SETUP_STAGE == 'NAMESPACE_IDENTITY':
+                failure.update(error='RuntimeError', namespace_failures=error.codes)
+            print(json.dumps(failure))
             return 2
     if args.output is None:
         parser.error('--output is required')

@@ -59,6 +59,26 @@ ERROR_CATEGORIES = ('Operation not permitted', 'Permission denied',
                     'No such file or directory', 'Read-only file system',
                     'unshare failed', 'write failed')
 
+NAMESPACE_FIELDS = {
+    'uids': 'UID_TRIPLET_MISMATCH',
+    'gids': 'GID_TRIPLET_MISMATCH',
+    'groups': 'SUPPLEMENTARY_GROUPS_NOT_EMPTY',
+    'uid_map': 'UID_MAP_MISMATCH',
+    'gid_map': 'GID_MAP_MISMATCH',
+    'setgroups_denied': 'SETGROUPS_DENIAL_NOT_OBSERVED',
+}
+NAMESPACE_FAILURE_CODES = frozenset(NAMESPACE_FIELDS.values()) | {
+    'CI_OWNER_ID_INVALID', 'IDENTITY_SHAPE_MISMATCH', 'IDENTITY_INVARIANT_UNKNOWN',
+}
+
+
+def bounded_namespace_failures(value):
+    if (type(value) is not list or not 1 <= len(value) <= len(NAMESPACE_FIELDS)
+            or any(type(code) is not str or code not in NAMESPACE_FAILURE_CODES for code in value)
+            or len(set(value)) != len(value)):
+        return []
+    return list(value)
+
 
 def failure_summary(stdout, stderr):
     import json
@@ -116,6 +136,8 @@ def failure_summary(stdout, stderr):
         'launcher_exit': payload.get('launcher_exit') if type(payload.get('launcher_exit')) is int and -255 <= payload['launcher_exit'] <= 255 else None,
         'bootstrap_reason':bootstrap_reason if type(bootstrap_reason) is str and bootstrap_reason in allowed_reasons else 'UNKNOWN',
         'stage': stage if type(stage) is str and stage in FAILURE_STAGES else 'UNKNOWN',
+        'namespace_failures': (bounded_namespace_failures(payload.get('namespace_failures'))
+                               if stage == 'NAMESPACE_IDENTITY' else []),
         'error_type': error if type(error) is str and error in FAILURE_TYPES else 'UNKNOWN',
         'errno': code if type(code) is int else None,
         'stderr_categories': [item for item in ERROR_CATEGORIES if item in safe_stderr],
@@ -183,3 +205,13 @@ def namespace_identity_pass(value, uid, gid):
                 or mapping != [[0, host, 1]]):
             return False
     return fresh_identity_pass({k:value[k] for k in ('uids','gids','groups','setgroups_denied')})
+
+
+def namespace_identity_failures(value, uid, gid):
+    """Report fields rejected by the existing predicate, for diagnostics only."""
+    if type(value) is not dict or set(value) != set(NAMESPACE_FIELDS):
+        return ['IDENTITY_SHAPE_MISMATCH']
+    expected = {'uids': [0, 0, 0], 'gids': [0, 0, 0], 'groups': [],
+                'uid_map': [[0, uid, 1]], 'gid_map': [[0, gid, 1]], 'setgroups_denied': True}
+    return [reason for field, reason in NAMESPACE_FIELDS.items()
+            if not namespace_identity_pass({**expected, field: value[field]}, uid, gid)]
