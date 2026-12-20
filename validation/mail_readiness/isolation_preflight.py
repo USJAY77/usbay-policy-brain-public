@@ -202,15 +202,16 @@ if sys.argv[3] in {'offline-mail-v1', 'runtime-artifacts-v1'}:
     from offline_mail_contract import preconditions_pass, verify_payload
     if not preconditions_pass(controls, fresh_identity, fresh_exec_gate):
         raise RuntimeError('OFFLINE_MAIL_PRECONDITIONS_FAILED')
-    binding = verify_payload(pathlib.Path('/source'), sys.argv[4])
-    if sys.argv[3] == 'runtime-artifacts-v1':
+    use_runtime_artifacts = sys.argv[3] == 'runtime-artifacts-v1'
+    binding = verify_payload(pathlib.Path('/source'), sys.argv[4], runtime_artifacts=use_runtime_artifacts)
+    if use_runtime_artifacts:
         from runtime_dependencies import activate_dependencies
         dependency_evidence = activate_dependencies(sys.argv[5])
         from runtime_artifact_cases import run as run_runtime
         runtime_artifact_result = run_runtime(binding, dependency_evidence['binding'])
     from offline_mail_cases import run
-    offline_mail_result = run(binding)
-    if sys.argv[3] == 'runtime-artifacts-v1':
+    offline_mail_result = run(binding, runtime_artifacts=use_runtime_artifacts)
+    if use_runtime_artifacts:
         # Recheck the exact dependency tree after all native crypto cases.
         from runtime_dependencies import verify_tree, read_regular
         dependency_raw = read_regular(pathlib.Path('/dependencies/.usbay-dependencies.json'), 1024 * 1024)
@@ -218,7 +219,7 @@ if sys.argv[3] in {'offline-mail-v1', 'runtime-artifacts-v1'}:
         if hashlib.sha256(dependency_raw).hexdigest() != sys.argv[5]:
             raise RuntimeError('RUNTIME_DEPENDENCY_BINDING_MISMATCH')
         verify_tree(pathlib.Path('/dependencies'), json.loads(dependency_raw))
-    if verify_payload(pathlib.Path('/source'), sys.argv[4]) != binding:
+    if verify_payload(pathlib.Path('/source'), sys.argv[4], runtime_artifacts=use_runtime_artifacts) != binding:
         raise RuntimeError('OFFLINE_MAIL_SOURCE_BINDING_MISMATCH')
 print(json.dumps({'controls':controls, 'fresh_identity':fresh_identity, 'fresh_exec_gate':fresh_exec_gate,
                   'offline_mail':offline_mail_result, 'runtime_artifacts':runtime_artifact_result}, sort_keys=True))
@@ -304,7 +305,7 @@ def main():
             (base / 'runtime-binding.json').chmod(0o600)
             (base / 'source/synthetic.py').write_text('# Synthetic source canary.\n')
             if args.offline_mail:
-                expected_mail = stage_source(repository, actual, base / 'source')
+                expected_mail = stage_source(repository, actual, base / 'source', runtime_artifacts=args.runtime_artifacts)
                 report['offline_mail_source_binding'] = hashlib.sha256(canonical(expected_mail)).hexdigest()
             dependency_binding = ''
             if args.runtime_artifacts:
@@ -347,10 +348,13 @@ def main():
                 report['fresh_identity'] = payload.get('fresh_identity')
                 report['mapping_policy_restored'] = payload.get('mapping_policy_restored', False)
                 mail = payload.get('offline_mail')
-                mail_passed = args.offline_mail and result_pass(mail, report['offline_mail_source_binding'])
-                mail_execution_proven = args.offline_mail and result_structure_pass(mail, report['offline_mail_source_binding'])
+                mail_binding = report.get('offline_mail_source_binding')
+                mail_passed = args.offline_mail and result_pass(
+                    mail, mail_binding, runtime_artifacts=args.runtime_artifacts)
+                mail_execution_proven = args.offline_mail and result_structure_pass(
+                    mail, mail_binding, runtime_artifacts=args.runtime_artifacts)
                 report['offline_mail_validation_passed'] = mail_passed
-                report['offline_mail'] = bounded_result(mail)
+                report['offline_mail'] = bounded_result(mail, runtime_artifacts=args.runtime_artifacts)
                 runtime_passed = not args.runtime_artifacts
                 runtime_execution_proven = not args.runtime_artifacts
                 if args.runtime_artifacts:

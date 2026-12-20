@@ -35,7 +35,7 @@ from governance.order_source_admission import (
     observation_payload,
 )
 from governance.product_dry_run import DryRunGrant
-from tests.test_gateway_request_identity import _resign, _setup
+from tests._gateway_request_identity_fixture import _resign, _setup
 
 
 def dispatch_worker(workflow, arguments):

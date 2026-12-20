@@ -115,6 +115,62 @@ class SourceBindingTests(unittest.TestCase):
                 contract.stage_source(Path('/unused'), self.head, self.root)
 
 
+class SignedProfileTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='usbay-inert-signed-source-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.head = 'a' * 40
+        sources = dict.fromkeys(contract.source_map(True), b'# Inert fixture.\n')
+        (self.root / 'synthetic.py').write_bytes(b'# Synthetic source canary.\n')
+        with patch.object(contract, 'committed_sources', return_value=sources):
+            self.binding = contract.stage_source(Path('/unused'), self.head, self.root,
+                                                 runtime_artifacts=True)
+        self.digest = hashlib.sha256(contract.canonical(self.binding)).hexdigest()
+
+    def test_signed_projection_rejects_missing_product_and_fixture_sources(self):
+        for name in contract.SIGNED_PRODUCT_PATHS + contract.SIGNED_TEST_PATHS:
+            with self.subTest(path=name):
+                path = self.root / name
+                original = path.read_bytes()
+                path.unlink()
+                with self.assertRaisesRegex(RuntimeError, 'OFFLINE_MAIL_SOURCE_BINDING_MISMATCH'):
+                    contract.verify_payload(self.root, self.head, runtime_artifacts=True)
+                path.write_bytes(original)
+        self.assertEqual(contract.verify_payload(self.root, self.head, runtime_artifacts=True), self.digest)
+
+    def test_signed_profile_rejects_missing_case_in_binding_and_report(self):
+        cases = contract.case_names(True)
+        report = dict(schema=contract.SCHEMA, source_binding=self.digest,
+                      reports=dict.fromkeys(cases, 'passed'), tests_run=len(cases), execution_authorized=False)
+        self.assertTrue(contract.result_pass(report, self.digest, runtime_artifacts=True))
+        self.assertFalse(contract.result_pass(report, self.digest))
+        missing = contract.SIGNED_CASE_NAMES[-1]
+        del report['reports'][missing]
+        report['tests_run'] -= 1
+        self.assertFalse(contract.result_pass(report, self.digest, runtime_artifacts=True))
+        self.binding['cases'].remove(missing)
+        (self.root / 'offline-mail-binding.json').write_bytes(contract.canonical(self.binding))
+        with self.assertRaisesRegex(RuntimeError, 'OFFLINE_MAIL_BINDING_INVALID'):
+            contract.verify_payload(self.root, self.head, runtime_artifacts=True)
+
+    def test_signed_cases_are_unique_and_exist_in_exact_test_class(self):
+        repository = Path(__file__).resolve().parents[2]
+        tree = ast.parse((repository / 'tests/test_offline_order_status_mail.py').read_bytes())
+        suite = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                     and node.name == 'OfflineOrderStatusMailTests')
+        names = {node.name for node in suite.body if isinstance(node, ast.FunctionDef)}
+        self.assertLessEqual(set(contract.SIGNED_CASE_NAMES), names)
+        self.assertEqual(len(contract.case_names(True)), len(set(contract.case_names(True))))
+
+    def test_every_signed_source_is_a_workflow_trigger(self):
+        repository = Path(__file__).resolve().parents[2]
+        workflow = (repository / '.github/workflows/mail-readiness-isolation.yml').read_text()
+        trigger_lines = workflow.split('    paths:\n', 1)[1].split('\n\n', 1)[0].splitlines()
+        paths = {line.strip().removeprefix('- ').strip("'") for line in trigger_lines}
+        self.assertLessEqual(set(contract.SIGNED_PRODUCT_PATHS + contract.SIGNED_TEST_PATHS), paths)
+
+
 class ReportTests(unittest.TestCase):
     def setUp(self):
         self.binding = 'c' * 64

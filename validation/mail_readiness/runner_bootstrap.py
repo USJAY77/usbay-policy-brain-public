@@ -246,7 +246,8 @@ def main():
         if args.offline_mail:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from offline_mail_contract import verify_staged_source
-            verify_staged_source(repository, args.expected_head, base / 'source', uid, gid)
+            verify_staged_source(repository, args.expected_head, base / 'source', uid, gid,
+                                 runtime_artifacts=args.runtime_artifacts)
         dependency_binding = ''
         if args.runtime_artifacts:
             from runtime_dependencies import verify_prepared_dependencies

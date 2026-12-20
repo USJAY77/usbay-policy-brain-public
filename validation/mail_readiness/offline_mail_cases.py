@@ -1,5 +1,7 @@
-"""Fixed stdlib-only synthetic cases. Import only after native isolation gates."""
+"""Fixed synthetic cases. Import only after native isolation gates."""
 from dataclasses import replace
+from importlib.util import find_spec
+from pathlib import Path
 import queue
 import threading
 import unittest
@@ -12,7 +14,7 @@ from governance.mail_draft_review import MailAttachment, MailDraft
 from governance.mail_preview_access_proposal import (
     HypotheticalSourceRecord, SOURCE_KINDS, analyze_hypothetical_sources, propose_binding,
 )
-from offline_mail_contract import CASE_NAMES, SCHEMA
+from offline_mail_contract import CASE_NAMES, SCHEMA, SIGNED_CASE_NAMES, case_names
 
 
 class OfflineMailCases(unittest.TestCase):
@@ -155,13 +157,14 @@ class OfflineMailCases(unittest.TestCase):
 
 class BoundedResult(unittest.TestResult):
     """Retain only fixed case names and outcomes; never format exception data."""
-    def __init__(self):
+    def __init__(self, cases):
         super().__init__()
+        self.cases = cases
         self.reports = {}
 
     def record(self, test, value):
         name = test._testMethodName
-        if name not in CASE_NAMES or name in self.reports:
+        if name not in self.cases or name in self.reports:
             raise RuntimeError('OFFLINE_MAIL_RESULT_INVALID')
         self.reports[name] = value
 
@@ -184,9 +187,22 @@ class BoundedResult(unittest.TestResult):
         self.record(test, 'failed')
 
 
-def run(source_binding):
+    def addSubTest(self, test, subtest, error):
+        if error is not None and test._testMethodName not in self.reports:
+            self.record(test, 'failed' if issubclass(error[0], test.failureException) else 'error')
+
+
+def run(source_binding, *, runtime_artifacts=False):
     suite = unittest.TestSuite(OfflineMailCases(name) for name in CASE_NAMES)
-    result = BoundedResult()
+    if runtime_artifacts:
+        test_package = find_spec('tests')
+        expected_path = str(Path(__file__).resolve().with_name('tests'))
+        if (test_package is None or test_package.origin is not None
+                or tuple(test_package.submodule_search_locations or ()) != (expected_path,)):
+            raise RuntimeError('OFFLINE_MAIL_SOURCE_BINDING_MISMATCH')
+        from tests.test_offline_order_status_mail import OfflineOrderStatusMailTests
+        suite.addTests(OfflineOrderStatusMailTests(name) for name in SIGNED_CASE_NAMES)
+    result = BoundedResult(case_names(runtime_artifacts))
     suite.run(result)
     return {'schema': SCHEMA, 'source_binding': source_binding,
             'reports': result.reports, 'tests_run': result.testsRun,
