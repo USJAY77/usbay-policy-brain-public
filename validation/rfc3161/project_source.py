@@ -18,18 +18,23 @@ GIT = '/usr/bin/git'
 MANIFEST = 'validation/rfc3161/candidate-files.json'
 MAX_FILE = 4 * 1024 * 1024
 MAX_TOTAL = 32 * 1024 * 1024
+RECEIPT = "component-projection-receipt.json"
+BUILD_OUTPUTS = {
+    "audit/rfc3161_info",
+    "validation/rfc3161/tests/make_memory_tsa_vectors",
+}
 
 
 class ProjectionError(RuntimeError):
     pass
 
 
-def _git(root: Path, *args: str) -> bytes:
+def _git(root: Path, *args: str, data: bytes = b"") -> bytes:
     try:
         result=subprocess.run([GIT,*args],cwd=root,
             env={'PATH':'/usr/bin:/bin','LC_ALL':'C','GIT_CONFIG_NOSYSTEM':'1',
                  'GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_SYSTEM':os.devnull},
-            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+            input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
             timeout=10,check=False)
         if result.returncode:raise ProjectionError('SOURCE_GIT_FAILED')
         return result.stdout
@@ -122,10 +127,16 @@ def project(source: Path | str, destination: Path | str, *, commit: str, tree: s
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--source',required=True)
     parser.add_argument('--destination',required=True);parser.add_argument('--commit',required=True);parser.add_argument('--tree',required=True)
-    parser.add_argument('--verify',action='store_true');args=parser.parse_args()
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--verify',action='store_true')
+    mode.add_argument('--verify-after-build',action='store_true')
+    mode.add_argument('--validation-git',action='store_true')
+    args=parser.parse_args()
     try:
-        operation=verify_projection if args.verify else project
-        result=operation(args.source,args.destination,commit=args.commit,tree=args.tree)
+        operation=(project_validation_git if args.validation_git
+                   else verify_projection if args.verify or args.verify_after_build else project)
+        options = {"allow_build_outputs": True} if args.verify_after_build else {}
+        result=operation(args.source,args.destination,commit=args.commit,tree=args.tree,**options)
         print(json.dumps({'status':result['status'],'commit':result['commit'],'tree':result['tree'],'files':len(result['files'])}))
         return 0
     except ProjectionError as error:reason=str(error)
@@ -133,12 +144,44 @@ def main():
     print(json.dumps({'status':'FAIL','reason':reason}));return 1
 
 
-def verify_projection(source, destination, *, commit, tree):
+def verify_projection(source, destination, *, commit, tree, allow_build_outputs=False):
     target=Path(destination).absolute()
     if not target.is_dir() or target.resolve(strict=True)!=target:
         raise ProjectionError('PROJECTION_ROOT_INVALID')
     with tempfile.TemporaryDirectory(prefix='usbay-source-recheck-') as temporary:
         expected=project(source,Path(temporary)/'expected',commit=commit,tree=tree)
+    if not (target / RECEIPT).is_file() or (target / RECEIPT).is_symlink():
+        raise ProjectionError("PROJECTED_RECEIPT_INVALID")
+    if (target / RECEIPT).read_bytes() != (json.dumps(expected, sort_keys=True, indent=2) + "\n").encode():
+        raise ProjectionError("PROJECTED_RECEIPT_INVALID")
+    allowed = set(expected["files"]) | {RECEIPT}
+    optional = BUILD_OUTPUTS if allow_build_outputs else set()
+    observed = set()
+    for folder, directories, files in os.walk(target, followlinks=False):
+        relative = Path(folder).relative_to(target)
+        if not relative.parts and ".git" in directories:
+            git_dir = target / ".git"
+            if (git_dir.is_symlink() or (git_dir / "objects/info/alternates").exists()
+                    or (git_dir / "objects/info/alternates").is_symlink()
+                    or _git(target, "remote").strip()
+                    or _git(target, "rev-parse", "HEAD").decode().strip() != commit
+                    or _git(target, "rev-parse", "HEAD^{tree}").decode().strip() != tree):
+                raise ProjectionError("PROJECTED_GIT_IDENTITY_MISMATCH")
+            directories.remove(".git")
+        for directory in directories:
+            name = (relative / directory).as_posix()
+            if (Path(folder, directory).is_symlink()
+                    or not any(path.startswith(name + "/") for path in allowed | optional)):
+                raise ProjectionError("PROJECTED_SOURCE_INVENTORY_INVALID")
+        for filename in files:
+            path = Path(folder, filename)
+            name = (relative / filename).as_posix()
+            info = path.lstat()
+            if name not in allowed | optional or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ProjectionError("PROJECTED_SOURCE_INVENTORY_INVALID")
+            observed.add(name)
+    if not allowed <= observed:
+        raise ProjectionError("PROJECTED_SOURCE_INVENTORY_INVALID")
     for name,identity in expected['files'].items():
         file=target/name
         if file.parent.resolve(strict=True)!=file.parent:
@@ -156,6 +199,30 @@ def verify_projection(source, destination, *, commit, tree):
             raise ProjectionError('PROJECTED_SOURCE_CHANGED')
     expected['status']='PROJECTED_SOURCE_REVERIFIED'
     return expected
+
+
+def project_validation_git(source, destination, *, commit, tree):
+    """Provide exact Git identity to tests without copying checkout trust or history."""
+    receipt = verify_projection(source, destination, commit=commit, tree=tree)
+    root = Path(source).absolute()
+    target = Path(destination).absolute()
+    git_dir = target / ".git"
+    if git_dir.exists() or git_dir.is_symlink():
+        raise ProjectionError("PROJECTED_GIT_ALREADY_EXISTS")
+    _git(target, "init", "--quiet", "--object-format=sha1", "--template=")
+    for kind, oid in (("commit", commit), ("tree", tree)):
+        if int(_git(root, "cat-file", "-s", oid)) > MAX_FILE:
+            raise ProjectionError("SOURCE_FILE_TOO_LARGE")
+        raw = _git(root, "cat-file", kind, oid)
+        written = _git(target, "hash-object", "-t", kind, "-w", "--stdin", data=raw)
+        if written.decode().strip() != oid:
+            raise ProjectionError("PROJECTED_GIT_OBJECT_MISMATCH")
+    (git_dir / "HEAD").write_text(commit + "\n", encoding="ascii")
+    if (_git(target, "rev-parse", "HEAD").decode().strip() != commit
+            or _git(target, "rev-parse", "HEAD^{tree}").decode().strip() != tree):
+        raise ProjectionError("PROJECTED_GIT_IDENTITY_MISMATCH")
+    receipt["status"] = "PROJECTED_VALIDATION_GIT_READY"
+    return receipt
 
 
 if __name__=='__main__':raise SystemExit(main())

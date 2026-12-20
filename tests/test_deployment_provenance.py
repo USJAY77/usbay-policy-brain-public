@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import secrets
 import traceback
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import gateway.app as gateway_app
 from audit.immutable_ledger import append_evidence_event, export_evidence_bundle
@@ -34,10 +38,19 @@ from security.deployment_attestation import (
     write_release_manifest,
 )
 from security.runtime_artifact_provenance import MAX_MANIFEST_BYTES, RuntimeArtifactError
+from security import runtime_artifact_authority as artifact_authority
+from security import runtime_artifact_provenance as artifact_provenance
 from security.hydra_consensus import HydraNodeDecision, evaluate_consensus, replay_registry_hash
 from tests.provenance_helpers import install_runtime_authority
 from tests.test_audit_exporter import isolated_anchor_keys
 from tests.test_worm_evidence_archive import _policy as retention_policy
+
+
+@pytest.fixture(autouse=True)
+def isolated_release_signing_material(monkeypatch):
+    # Some CI-lineage cases clear USBAY_ENV to exercise mode selection. Use the
+    # same ephemeral material pattern as the synthetic staging artifact fixture.
+    monkeypatch.setenv("USBAY_DEPLOYMENT_SIGNING_MATERIAL", secrets.token_hex(32))
 
 
 def _node_policy(tmp_path: Path) -> tuple[Path, str]:
@@ -267,6 +280,37 @@ def test_production_exact_commit_enforcement(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     monkeypatch.setenv("GITHUB_SHA", "d" * 40)
+    root = tmp_path / "artifact"
+    root.mkdir()
+    managed = b"# synthetic source fixture\n"
+    (root / "fixture.py").write_bytes(managed)
+    entries = [{
+        "path": "fixture.py", "mode": "100644", "size": len(managed),
+        "sha256": hashlib.sha256(managed).hexdigest(),
+    }]
+    # This one-process test provides an ephemeral producer for the production
+    # verifier branch. No key is serialized or added to an operational registry.
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key().public_bytes_raw()
+    key_id = artifact_provenance.public_key_id(public)
+    manifest = {
+        "schema_version": artifact_provenance.MANIFEST_SCHEMA,
+        "producer_contract": artifact_provenance.PRODUCER_CONTRACT,
+        "producer_key_id": key_id, "producer_scope": "production",
+        "source_commit": "d" * 40, "source_tree_reference": "b" * 40,
+        "managed_files": entries,
+        "managed_set_hash": hashlib.sha256(artifact_provenance.canonical_bytes(entries)).hexdigest(),
+        "build_reference": None, "created_at": "2026-01-01T00:00:00Z", "manifest_id": "c" * 32,
+    }
+    manifest["manifest_digest"] = artifact_provenance.manifest_digest(manifest)
+    manifest["signature"] = base64.b64encode(key.sign(artifact_provenance.signature_payload(manifest))).decode("ascii")
+    (root / artifact_authority.MANIFEST_NAME).write_bytes(artifact_provenance.canonical_bytes(manifest))
+    monkeypatch.setattr(artifact_authority, "REPO_ROOT", root)
+    monkeypatch.setattr(artifact_authority, "_runtime_authority", None)
+    monkeypatch.setenv("USBAY_RUNTIME_SOURCE_MANIFEST", artifact_authority.MANIFEST_NAME)
+    monkeypatch.setenv("USBAY_RUNTIME_ARTIFACT_PRODUCER_SCOPE", "production")
+    monkeypatch.setenv("USBAY_RUNTIME_ARTIFACT_PRODUCER_KEY_ID", key_id)
+    monkeypatch.setenv("USBAY_RUNTIME_ARTIFACT_PRODUCER_PUBLIC_KEY", base64.b64encode(public).decode("ascii"))
     node_policy, node_id = _node_policy(tmp_path)
     path = _write_manifest(tmp_path / "governance_release.json", _manifest(node_id=node_id, git_commit="c" * 40))
 

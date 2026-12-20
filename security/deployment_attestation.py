@@ -435,7 +435,9 @@ def _authority_id(
 
 def resolve_runtime_provenance_authority(
     path: Path | str = DEFAULT_GOVERNANCE_RELEASE_PATH,
-    *, artifact_authority: RuntimeArtifactAuthority | None = None,
+    *,
+    artifact_authority: RuntimeArtifactAuthority | None = None,
+    expected_git_commit: str | None = None,
 ) -> RuntimeProvenanceAuthority:
     artifact = (
         _artifact_authority(artifact_authority)
@@ -443,9 +445,18 @@ def resolve_runtime_provenance_authority(
     )
     path = resolve_release_manifest_path(path)
     manifest = _load_manifest(path)
+    if expected_git_commit is not None and (
+        _valid_git_sha(expected_git_commit) != expected_git_commit
+        or manifest.get("git_commit") != expected_git_commit
+    ):
+        raise DeploymentAttestationError("git_commit_mismatch")
     bootstrap = bootstrap_runtime_provenance(
-        str(manifest.get("git_commit", "")), artifact_authority=artifact,
+        str(manifest.get("git_commit", "")),
+        expected_git_commit=expected_git_commit,
+        artifact_authority=artifact,
     )
+    if expected_git_commit is not None and bootstrap.context.current_commit != expected_git_commit:
+        raise DeploymentAttestationError("git_commit_mismatch")
     context = bootstrap.context.to_dict()
     summary = validate_release_manifest(
         path, expected_provenance_context=context, artifact_authority=artifact,
