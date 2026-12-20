@@ -183,6 +183,8 @@ def verified_source(repository, head, uid, gid):
 
 
 def launcher_diagnostics(stdout, stderr, exit_code):
+    from result_contract import bounded_namespace_failures
+
     raw = stderr[:16384] if type(stderr) is bytes else b''
     categories = [code for code, needle in (
         ('UID_MAP_HELPER_ERROR', b'newuidmap'),
@@ -211,6 +213,8 @@ def launcher_diagnostics(stdout, stderr, exit_code):
               'SOURCE_BIND','DEPENDENCY_BIND','DEVICE_BIND','CHROOT','DROP_CAPABILITIES','KERNEL_RESTRICTIONS','FRESH_CHILD_CONTROLS'}
     types = {'PermissionError','OSError','RuntimeError','CalledProcessError','TimeoutExpired'}
     return {'stage':child.get('stage') if type(child.get('stage')) is str and child['stage'] in stages else 'NAMESPACE_LAUNCH',
+            'namespace_failures': (bounded_namespace_failures(child.get('namespace_failures'))
+                                   if child.get('stage') == 'NAMESPACE_IDENTITY' else []),
             'error':child.get('error') if type(child.get('error')) is str and child['error'] in types else 'RuntimeError',
             'errno':child.get('errno') if type(child.get('errno')) is int else None,
             'launcher_categories':categories,
@@ -243,8 +247,8 @@ def main():
         st = base.lstat()
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_gid != gid or stat.S_IMODE(st.st_mode) != 0o700:
             raise RuntimeError('TEMPORARY_OWNER_MISMATCH')
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
         if args.offline_mail:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
             from offline_mail_contract import verify_staged_source
             verify_staged_source(repository, args.expected_head, base / 'source', uid, gid)
         dependency_binding = ''
