@@ -15,7 +15,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from execution_boundary import executable_binding, runtime_binding_pass, fresh_exec_gate_pass, runtime_alias_target
 from result_contract import controls_pass, failure_summary, namespace_launch_prefix, namespace_mapping_args, supported_unshare_version, namespace_identity_pass, fresh_identity_pass
-from result_contract import bounded_namespace_failures, namespace_identity_failures
+from result_contract import bounded_namespace_continuity, bounded_namespace_failures, namespace_identity_failures
 from offline_mail_contract import stage_source, canonical, result_pass, result_structure_pass, bounded_result
 
 PYTHON = str(Path(sys.executable).resolve())
@@ -74,7 +74,20 @@ def kernel_restrictions(loader):
     return abi
 
 
-def inside(temporary, host_uid, host_gid, offline_mail=False, expected_head=None, runtime_artifacts=False, dependency_binding=None):
+def child_namespace_fingerprint(challenge):
+    if type(challenge) is not str or not re.fullmatch(r'[0-9a-f]{32}', challenge):
+        return None
+    try:
+        namespace = os.readlink('/proc/self/ns/user')
+    except OSError:
+        return None
+    if not re.fullmatch(r'user:\[[0-9]{1,20}\]', namespace):
+        return None
+    return hashlib.sha256((challenge + ':' + namespace).encode('ascii')).hexdigest()
+
+
+def inside(temporary, host_uid, host_gid, offline_mail=False, expected_head=None,
+           runtime_artifacts=False, dependency_binding=None, namespace_fingerprint=None):
     global SETUP_STAGE
     SETUP_STAGE = 'NAMESPACE_IDENTITY'
     if any(type(value) is not int or not 1 <= value <= 2147483647 for value in (host_uid, host_gid)):
@@ -241,10 +254,13 @@ print(json.dumps({'controls':controls, 'fresh_identity':fresh_identity, 'fresh_e
                             expected_head or '', dependency_binding or ''],
                            capture_output=True, text=True, timeout=15, check=True)
     payload = json.loads(child.stdout)
-    print(json.dumps({'controls': payload['controls'], 'landlock_abi': abi,
-                      'namespace_identity':identity, 'fresh_identity':payload['fresh_identity'],
-                      'runtime_binding':observed_runtime, 'fresh_exec_gate':payload['fresh_exec_gate'],
-                      'offline_mail':payload['offline_mail'], 'runtime_artifacts':payload['runtime_artifacts']}, sort_keys=True))
+    result = {'controls': payload['controls'], 'landlock_abi': abi,
+              'namespace_identity':identity, 'fresh_identity':payload['fresh_identity'],
+              'runtime_binding':observed_runtime, 'fresh_exec_gate':payload['fresh_exec_gate'],
+              'offline_mail':payload['offline_mail'], 'runtime_artifacts':payload['runtime_artifacts']}
+    if namespace_fingerprint is not None:
+        result['namespace_fingerprint'] = namespace_fingerprint
+    print(json.dumps(result, sort_keys=True))
 
 
 def main():
@@ -257,18 +273,23 @@ def main():
     parser.add_argument('--offline-mail', action='store_true')
     parser.add_argument('--runtime-artifacts', action='store_true')
     parser.add_argument('--dependency-binding')
+    parser.add_argument('--namespace-challenge')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     if args.runtime_artifacts:
         args.offline_mail = True
     if args.inside:
+        namespace_fingerprint = child_namespace_fingerprint(args.namespace_challenge)
         try:
-            inside(args.inside, args.inside_host_uid, args.inside_host_gid, args.offline_mail, args.expected_head, args.runtime_artifacts, args.dependency_binding)
+            inside(args.inside, args.inside_host_uid, args.inside_host_gid, args.offline_mail, args.expected_head, args.runtime_artifacts, args.dependency_binding,
+                   namespace_fingerprint=namespace_fingerprint)
             return 0
         except BaseException as error:
             failure = {'stage':SETUP_STAGE, 'error': type(error).__name__, 'errno': getattr(error, 'errno', None)}
             if type(error) is NamespaceIdentityError and SETUP_STAGE == 'NAMESPACE_IDENTITY':
                 failure.update(error='RuntimeError', namespace_failures=error.codes)
+            if namespace_fingerprint is not None:
+                failure['namespace_fingerprint'] = namespace_fingerprint
             print(json.dumps(failure))
             return 2
     if args.output is None:
@@ -357,6 +378,7 @@ def main():
                 report['fresh_exec_gate'] = payload.get('fresh_exec_gate')
                 report['runtime_binding_verified'] = runtime_binding_pass(expected_runtime, payload.get('runtime_binding'))
                 report['namespace_identity'] = payload.get('namespace_identity')
+                report['namespace_continuity'] = bounded_namespace_continuity(payload.get('namespace_continuity'))
                 report['fresh_identity'] = payload.get('fresh_identity')
                 report['mapping_policy_restored'] = payload.get('mapping_policy_restored', False)
                 mail = payload.get('offline_mail')

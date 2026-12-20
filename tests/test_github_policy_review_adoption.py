@@ -263,3 +263,41 @@ def test_durable_live_adoption_survives_comment_but_not_a_real_objection():
     reviews.append(dict(reviews[0], id=4, state="CHANGES_REQUESTED"))
     reviews.append(dict(neutral, id=5))
     assert verify(record, responses)["reason"] == "GITHUB_POLICY_SCOPED_REVIEWS_PENDING"
+
+
+@pytest.mark.parametrize(("status", "remaining", "classification"), [
+    (403, "15", "FORBIDDEN_UNCLASSIFIED"),
+    (403, "0", "RATE_LIMIT_INDICATED"),
+    (429, None, "RATE_LIMIT_INDICATED"),
+    (404, None, "EVIDENCE_UNAVAILABLE"),
+    (401, None, "AUTHENTICATION_REJECTED"),
+])
+def test_http_denial_is_bounded_and_never_retried(status, remaining, classification):
+    from email.message import Message
+    from urllib.error import HTTPError
+
+    record, responses, _ = fixture()
+    route = "pulls/410/reviews?per_page=100&page=1"
+    headers = Message()
+    if remaining is not None:
+        headers["X-RateLimit-Remaining"] = remaining
+    headers["Retry-After"] = "PRIVATE_CANARY"
+    headers["X-GitHub-Request-Id"] = "ABCD:EF01:CDEF:1234"
+    headers["X-Unrelated"] = "PRIVATE_CANARY"
+    attempts = []
+
+    def get(path):
+        attempts.append(path)
+        if path == route:
+            raise HTTPError("https://example.invalid/PRIVATE_CANARY", status, "PRIVATE_CANARY", headers, None)
+        return responses[path]
+
+    result = verify_github_adoption(record, MANIFEST, POLICY, HEAD, get=get)
+    assert result["decision"] == "FAIL_CLOSED" and result["policy_adopted"] is False
+    assert result["http_status"] == status
+    expected = {"step": "REVIEWS", "classification": classification, "request_id": "ABCD:EF01:CDEF:1234"}
+    if remaining is not None:
+        expected["rate_limit_remaining"] = int(remaining)
+    assert result["http_diagnostic"] == expected
+    assert attempts.count(route) == 1 and attempts[-1] == route
+    assert "PRIVATE_CANARY" not in repr(result)

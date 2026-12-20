@@ -180,3 +180,31 @@ class LauncherDiagnosticsTests(unittest.TestCase):
     def test_oversized_unknown_stdout_cannot_inject_fields(self):
         result=b.launcher_diagnostics(b'x'*16385,b'',1)
         self.assertEqual(result['stage'],'NAMESPACE_LAUNCH')
+
+
+class NamespaceContinuityTests(unittest.TestCase):
+    def test_namespace_observation_only_reports_bounded_comparison(self):
+        import json
+        from isolation_preflight import child_namespace_fingerprint
+        from result_contract import failure_summary
+
+        challenge = 'a' * 32
+        guard = Path('/inert-guard')
+        st = SimpleNamespace(st_mode=0o600)
+        for label, child in (('SAME_USER_NAMESPACE', 'user:[123]'),
+                             ('DIFFERENT_USER_NAMESPACE', 'user:[456]'),
+                             ('CHILD_OBSERVATION_MISSING', 'PRIVATE_CANARY')):
+            with self.subTest(label=label):
+                with patch('isolation_preflight.os.readlink', return_value=child):
+                    digest = child_namespace_fingerprint(challenge)
+                payload = json.dumps({'namespace_fingerprint': digest})
+                with patch.object(b, 'snapshot', return_value=(st, b'user:[123]')):
+                    self.assertEqual(b.namespace_continuity(guard, challenge, payload.encode()), label)
+                safe = failure_summary(json.dumps({'namespace_continuity': label,
+                                                   'namespace_fingerprint': digest}), '')
+                self.assertEqual(safe['namespace_continuity'], label)
+                self.assertNotIn('namespace_fingerprint', safe)
+        with patch.object(b, 'snapshot', side_effect=FileNotFoundError):
+            self.assertEqual(b.namespace_continuity(guard, challenge, b''), 'GUARD_OBSERVATION_MISSING')
+        self.assertEqual(failure_summary('{"namespace_continuity":"PRIVATE_CANARY"}', '')
+                         ['namespace_continuity'], 'UNKNOWN')

@@ -1,4 +1,14 @@
 """Non-authorizing completeness checks for synthetic validation evidence."""
+
+NAMESPACE_CONTINUITY = frozenset({
+    'GUARD_OBSERVATION_MISSING', 'CHILD_OBSERVATION_MISSING',
+    'SAME_USER_NAMESPACE', 'DIFFERENT_USER_NAMESPACE',
+})
+
+
+def bounded_namespace_continuity(value):
+    return value if type(value) is str and value in NAMESPACE_CONTINUITY else 'UNKNOWN'
+
 REQUIRED_CONTROLS = frozenset({
     'source_read_allowed', 'source_write_denied', 'runtime_write_denied', 'host_file_read_denied',
     'host_process_metadata_denied', 'network_denied', 'shell_exec_denied',
@@ -136,6 +146,7 @@ def failure_summary(stdout, stderr):
         'launcher_exit': payload.get('launcher_exit') if type(payload.get('launcher_exit')) is int and -255 <= payload['launcher_exit'] <= 255 else None,
         'bootstrap_reason':bootstrap_reason if type(bootstrap_reason) is str and bootstrap_reason in allowed_reasons else 'UNKNOWN',
         'stage': stage if type(stage) is str and stage in FAILURE_STAGES else 'UNKNOWN',
+        'namespace_continuity': bounded_namespace_continuity(payload.get('namespace_continuity')),
         'namespace_failures': (bounded_namespace_failures(payload.get('namespace_failures'))
                                if stage == 'NAMESPACE_IDENTITY' else []),
         'error_type': error if type(error) is str and error in FAILURE_TYPES else 'UNKNOWN',

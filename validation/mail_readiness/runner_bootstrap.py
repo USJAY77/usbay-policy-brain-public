@@ -1,10 +1,12 @@
 """Fixed ephemeral-CI bootstrap. No application execution or product authority."""
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -182,6 +184,26 @@ def verified_source(repository, head, uid, gid):
             raise RuntimeError('SOURCE_BYTES_MISMATCH')
 
 
+def namespace_continuity(guard, challenge, stdout):
+    try:
+        st, observation = snapshot(guard / 'namespace-observation')
+    except (OSError, RuntimeError):
+        return 'GUARD_OBSERVATION_MISSING'
+    if stat.S_IMODE(st.st_mode) != 0o600 or not re.fullmatch(rb'user:\[[0-9]{1,20}\]', observation):
+        return 'GUARD_OBSERVATION_MISSING'
+    if type(stdout) is not bytes or len(stdout) > 16384:
+        return 'CHILD_OBSERVATION_MISSING'
+    try:
+        payload = json.loads(stdout)
+    except (UnicodeError, ValueError):
+        return 'CHILD_OBSERVATION_MISSING'
+    value = payload.get('namespace_fingerprint') if type(payload) is dict else None
+    if type(value) is not str or not re.fullmatch(r'[0-9a-f]{64}', value):
+        return 'CHILD_OBSERVATION_MISSING'
+    expected = hashlib.sha256(challenge.encode('ascii') + b':' + observation).hexdigest()
+    return 'SAME_USER_NAMESPACE' if value == expected else 'DIFFERENT_USER_NAMESPACE'
+
+
 def launcher_diagnostics(stdout, stderr, exit_code):
     from result_contract import bounded_namespace_failures
 
@@ -285,19 +307,25 @@ def main():
                     binding = guard/'binding.json'
                     binding.write_text(json.dumps({'uid':uid,'gid':gid,'head':args.expected_head}))
                     os.chmod(binding,0o600)
-                    return subprocess.run(argv, env={'PATH':str(guard)+':/usr/bin:/bin', 'PYTHONDONTWRITEBYTECODE':'1'},
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=50)
-            result = run_with_policy(uid, gid, launch)
+                    challenge = secrets.token_hex(16)
+                    result = subprocess.run([*argv, '--namespace-challenge', challenge],
+                                            env={'PATH':str(guard)+':/usr/bin:/bin', 'PYTHONDONTWRITEBYTECODE':'1'},
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=50)
+                    return result, namespace_continuity(guard, challenge, result.stdout)
+            result, continuity = run_with_policy(uid, gid, launch)
         finally:
             os.close(lock)
         # Return only bounded classification/identity/control JSON, never raw stderr.
         if result.returncode:
             safe = launcher_diagnostics(result.stdout, result.stderr, result.returncode)
+            safe['namespace_continuity'] = continuity
             print(json.dumps(safe))
             return 2
         payload = json.loads(result.stdout)
         if type(payload) is not dict:
             raise RuntimeError('BOOTSTRAP_RESULT_INVALID')
+        payload.pop('namespace_fingerprint', None)
+        payload['namespace_continuity'] = continuity
         payload['mapping_policy_restored'] = True
         print(json.dumps(payload))
         return 0

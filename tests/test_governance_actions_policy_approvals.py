@@ -21,6 +21,8 @@ def _approval_decision_report(evidence: dict) -> dict[str, object]:
     }
     if "http_status" in evidence:
         report["http_status"] = evidence["http_status"]
+    if "http_diagnostic" in evidence:
+        report["http_diagnostic"] = evidence["http_diagnostic"]
     return report
 
 
