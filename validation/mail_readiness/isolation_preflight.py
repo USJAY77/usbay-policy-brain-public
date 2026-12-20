@@ -15,12 +15,19 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from execution_boundary import executable_binding, runtime_binding_pass, fresh_exec_gate_pass, runtime_alias_target
 from result_contract import controls_pass, failure_summary, namespace_launch_prefix, namespace_mapping_args, supported_unshare_version, namespace_identity_pass, fresh_identity_pass
+from result_contract import bounded_namespace_continuity, bounded_namespace_failures, namespace_identity_failures
 from offline_mail_contract import stage_source, canonical, result_pass, result_structure_pass, bounded_result
 
 PYTHON = str(Path(sys.executable).resolve())
 GIT = '/usr/bin/git'
 SETUP_STAGE = 'NAMESPACE_LAUNCH'
 CONTROLLER_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+class NamespaceIdentityError(RuntimeError):
+    def __init__(self, message, codes):
+        super().__init__(message)
+        self.codes = bounded_namespace_failures(codes)
 
 def kernel_restrictions(loader):
     libc = ctypes.CDLL(None, use_errno=True)
@@ -67,14 +74,27 @@ def kernel_restrictions(loader):
     return abi
 
 
-def inside(temporary, host_uid, host_gid, offline_mail=False, expected_head=None, runtime_artifacts=False, dependency_binding=None):
+def child_namespace_fingerprint(challenge):
+    if type(challenge) is not str or not re.fullmatch(r'[0-9a-f]{32}', challenge):
+        return None
+    try:
+        namespace = os.readlink('/proc/self/ns/user')
+    except OSError:
+        return None
+    if not re.fullmatch(r'user:\[[0-9]{1,20}\]', namespace):
+        return None
+    return hashlib.sha256((challenge + ':' + namespace).encode('ascii')).hexdigest()
+
+
+def inside(temporary, host_uid, host_gid, offline_mail=False, expected_head=None,
+           runtime_artifacts=False, dependency_binding=None, namespace_fingerprint=None):
     global SETUP_STAGE
     SETUP_STAGE = 'NAMESPACE_IDENTITY'
     if any(type(value) is not int or not 1 <= value <= 2147483647 for value in (host_uid, host_gid)):
-        raise RuntimeError('CI_OWNER_ID_INVALID')
+        raise NamespaceIdentityError('CI_OWNER_ID_INVALID', ['CI_OWNER_ID_INVALID'])
     # Supplementary groups were cleared before unshare; the fixed mapping guard must deny setgroups before gid_map.
     if os.getgroups():
-        raise RuntimeError('SUPPLEMENTARY_GROUPS_NOT_EMPTY')
+        raise NamespaceIdentityError('SUPPLEMENTARY_GROUPS_NOT_EMPTY', ['SUPPLEMENTARY_GROUPS_NOT_EMPTY'])
     os.setresgid(0, 0, 0)
     identity = {
         'uids': list(os.getresuid()), 'gids': list(os.getresgid()), 'groups': os.getgroups(),
@@ -83,7 +103,9 @@ def inside(temporary, host_uid, host_gid, offline_mail=False, expected_head=None
         'setgroups_denied': Path('/proc/self/setgroups').read_text().strip() == 'deny',
     }
     if not namespace_identity_pass(identity, host_uid, host_gid):
-        raise RuntimeError('NAMESPACE_IDENTITY_MISMATCH')
+        raise NamespaceIdentityError('NAMESPACE_IDENTITY_MISMATCH',
+                                     namespace_identity_failures(identity, host_uid, host_gid)
+                                     or ['IDENTITY_INVARIANT_UNKNOWN'])
     SETUP_STAGE = 'SOURCE_OWNER_BINDING'
     base = Path(temporary).resolve(strict=True)
     if base.stat().st_uid != os.geteuid() or base.stat().st_gid != os.getegid() or os.geteuid() != 0:
@@ -202,15 +224,16 @@ if sys.argv[3] in {'offline-mail-v1', 'runtime-artifacts-v1'}:
     from offline_mail_contract import preconditions_pass, verify_payload
     if not preconditions_pass(controls, fresh_identity, fresh_exec_gate):
         raise RuntimeError('OFFLINE_MAIL_PRECONDITIONS_FAILED')
-    binding = verify_payload(pathlib.Path('/source'), sys.argv[4])
-    if sys.argv[3] == 'runtime-artifacts-v1':
+    use_runtime_artifacts = sys.argv[3] == 'runtime-artifacts-v1'
+    binding = verify_payload(pathlib.Path('/source'), sys.argv[4], runtime_artifacts=use_runtime_artifacts)
+    if use_runtime_artifacts:
         from runtime_dependencies import activate_dependencies
         dependency_evidence = activate_dependencies(sys.argv[5])
         from runtime_artifact_cases import run as run_runtime
         runtime_artifact_result = run_runtime(binding, dependency_evidence['binding'])
     from offline_mail_cases import run
-    offline_mail_result = run(binding)
-    if sys.argv[3] == 'runtime-artifacts-v1':
+    offline_mail_result = run(binding, runtime_artifacts=use_runtime_artifacts)
+    if use_runtime_artifacts:
         # Recheck the exact dependency tree after all native crypto cases.
         from runtime_dependencies import verify_tree, read_regular
         dependency_raw = read_regular(pathlib.Path('/dependencies/.usbay-dependencies.json'), 1024 * 1024)
@@ -218,7 +241,7 @@ if sys.argv[3] in {'offline-mail-v1', 'runtime-artifacts-v1'}:
         if hashlib.sha256(dependency_raw).hexdigest() != sys.argv[5]:
             raise RuntimeError('RUNTIME_DEPENDENCY_BINDING_MISMATCH')
         verify_tree(pathlib.Path('/dependencies'), json.loads(dependency_raw))
-    if verify_payload(pathlib.Path('/source'), sys.argv[4]) != binding:
+    if verify_payload(pathlib.Path('/source'), sys.argv[4], runtime_artifacts=use_runtime_artifacts) != binding:
         raise RuntimeError('OFFLINE_MAIL_SOURCE_BINDING_MISMATCH')
 print(json.dumps({'controls':controls, 'fresh_identity':fresh_identity, 'fresh_exec_gate':fresh_exec_gate,
                   'offline_mail':offline_mail_result, 'runtime_artifacts':runtime_artifact_result}, sort_keys=True))
@@ -231,10 +254,13 @@ print(json.dumps({'controls':controls, 'fresh_identity':fresh_identity, 'fresh_e
                             expected_head or '', dependency_binding or ''],
                            capture_output=True, text=True, timeout=15, check=True)
     payload = json.loads(child.stdout)
-    print(json.dumps({'controls': payload['controls'], 'landlock_abi': abi,
-                      'namespace_identity':identity, 'fresh_identity':payload['fresh_identity'],
-                      'runtime_binding':observed_runtime, 'fresh_exec_gate':payload['fresh_exec_gate'],
-                      'offline_mail':payload['offline_mail'], 'runtime_artifacts':payload['runtime_artifacts']}, sort_keys=True))
+    result = {'controls': payload['controls'], 'landlock_abi': abi,
+              'namespace_identity':identity, 'fresh_identity':payload['fresh_identity'],
+              'runtime_binding':observed_runtime, 'fresh_exec_gate':payload['fresh_exec_gate'],
+              'offline_mail':payload['offline_mail'], 'runtime_artifacts':payload['runtime_artifacts']}
+    if namespace_fingerprint is not None:
+        result['namespace_fingerprint'] = namespace_fingerprint
+    print(json.dumps(result, sort_keys=True))
 
 
 def main():
@@ -247,16 +273,24 @@ def main():
     parser.add_argument('--offline-mail', action='store_true')
     parser.add_argument('--runtime-artifacts', action='store_true')
     parser.add_argument('--dependency-binding')
+    parser.add_argument('--namespace-challenge')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     if args.runtime_artifacts:
         args.offline_mail = True
     if args.inside:
+        namespace_fingerprint = child_namespace_fingerprint(args.namespace_challenge)
         try:
-            inside(args.inside, args.inside_host_uid, args.inside_host_gid, args.offline_mail, args.expected_head, args.runtime_artifacts, args.dependency_binding)
+            inside(args.inside, args.inside_host_uid, args.inside_host_gid, args.offline_mail, args.expected_head, args.runtime_artifacts, args.dependency_binding,
+                   namespace_fingerprint=namespace_fingerprint)
             return 0
         except BaseException as error:
-            print(json.dumps({'stage':SETUP_STAGE, 'error': type(error).__name__, 'errno': getattr(error, 'errno', None)}))
+            failure = {'stage':SETUP_STAGE, 'error': type(error).__name__, 'errno': getattr(error, 'errno', None)}
+            if type(error) is NamespaceIdentityError and SETUP_STAGE == 'NAMESPACE_IDENTITY':
+                failure.update(error='RuntimeError', namespace_failures=error.codes)
+            if namespace_fingerprint is not None:
+                failure['namespace_fingerprint'] = namespace_fingerprint
+            print(json.dumps(failure))
             return 2
     if args.output is None:
         parser.error('--output is required')
@@ -293,6 +327,7 @@ def main():
             if not supported_unshare_version(version):
                 raise RuntimeError('UNSHARE_VERSION_UNSUPPORTED')
             report['unshare_version'] = version.strip().rsplit(' ', 1)[1]
+            report['mapping_method'] = 'parent_verified_uid_then_setgroups_deny_then_gid'
             report['namespace_mapping'] = {'host_uid':owner_uid, 'host_gid':owner_gid, 'inner_uid':0, 'inner_gid':0, 'count':1}
             report['mapping_helpers_present'] = {'uid':shutil.which('newuidmap', path='/usr/bin:/bin') is not None, 'gid':shutil.which('newgidmap', path='/usr/bin:/bin') is not None}
         with tempfile.TemporaryDirectory(prefix='usbay-synthetic-preflight-') as name:
@@ -304,7 +339,7 @@ def main():
             (base / 'runtime-binding.json').chmod(0o600)
             (base / 'source/synthetic.py').write_text('# Synthetic source canary.\n')
             if args.offline_mail:
-                expected_mail = stage_source(repository, actual, base / 'source')
+                expected_mail = stage_source(repository, actual, base / 'source', runtime_artifacts=args.runtime_artifacts)
                 report['offline_mail_source_binding'] = hashlib.sha256(canonical(expected_mail)).hexdigest()
             dependency_binding = ''
             if args.runtime_artifacts:
@@ -344,13 +379,17 @@ def main():
                 report['fresh_exec_gate'] = payload.get('fresh_exec_gate')
                 report['runtime_binding_verified'] = runtime_binding_pass(expected_runtime, payload.get('runtime_binding'))
                 report['namespace_identity'] = payload.get('namespace_identity')
+                report['namespace_continuity'] = bounded_namespace_continuity(payload.get('namespace_continuity'))
                 report['fresh_identity'] = payload.get('fresh_identity')
                 report['mapping_policy_restored'] = payload.get('mapping_policy_restored', False)
                 mail = payload.get('offline_mail')
-                mail_passed = args.offline_mail and result_pass(mail, report['offline_mail_source_binding'])
-                mail_execution_proven = args.offline_mail and result_structure_pass(mail, report['offline_mail_source_binding'])
+                mail_binding = report.get('offline_mail_source_binding')
+                mail_passed = args.offline_mail and result_pass(
+                    mail, mail_binding, runtime_artifacts=args.runtime_artifacts)
+                mail_execution_proven = args.offline_mail and result_structure_pass(
+                    mail, mail_binding, runtime_artifacts=args.runtime_artifacts)
                 report['offline_mail_validation_passed'] = mail_passed
-                report['offline_mail'] = bounded_result(mail)
+                report['offline_mail'] = bounded_result(mail, runtime_artifacts=args.runtime_artifacts)
                 runtime_passed = not args.runtime_artifacts
                 runtime_execution_proven = not args.runtime_artifacts
                 if args.runtime_artifacts:

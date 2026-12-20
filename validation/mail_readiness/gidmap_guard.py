@@ -66,7 +66,8 @@ def main():
             st = os.fstat(proc)
             if st.st_uid != 0 or st.st_gid != 0:
                 raise RuntimeError('GID_GUARD_OWNER_INVALID')
-            if os.readlink('ns/user',dir_fd=proc) == os.readlink('/proc/self/ns/user'):
+            namespace = os.readlink('ns/user', dir_fd=proc)
+            if namespace == os.readlink('/proc/self/ns/user'):
                 raise RuntimeError('GID_GUARD_NAMESPACE_INVALID')
             def read(name):
                 if name not in {'uid_map','gid_map','setgroups'}:
@@ -85,6 +86,18 @@ def main():
                     if os.write(fd,data)!=len(data):raise RuntimeError('GID_GUARD_SHORT_WRITE')
                 finally:os.close(fd)
             apply_group_map(read,write,uid,gid)
+            # This private observation is advisory and never replaces either readback.
+            try:
+                if (re.fullmatch(r'user:\[[0-9]{1,20}\]', namespace)
+                        and namespace == os.readlink('ns/user', dir_fd=proc)):
+                    fd = os.open(here / 'namespace-observation',
+                                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                    try:
+                        os.write(fd, namespace.encode('ascii'))
+                    finally:
+                        os.close(fd)
+            except OSError:
+                pass
         finally:os.close(proc)
         return 0
     except BaseException as error:

@@ -1,4 +1,14 @@
 """Non-authorizing completeness checks for synthetic validation evidence."""
+
+NAMESPACE_CONTINUITY = frozenset({
+    'GUARD_OBSERVATION_MISSING', 'CHILD_OBSERVATION_MISSING',
+    'SAME_USER_NAMESPACE', 'DIFFERENT_USER_NAMESPACE',
+})
+
+
+def bounded_namespace_continuity(value):
+    return value if type(value) is str and value in NAMESPACE_CONTINUITY else 'UNKNOWN'
+
 REQUIRED_CONTROLS = frozenset({
     'source_read_allowed', 'source_write_denied', 'runtime_write_denied', 'host_file_read_denied',
     'host_process_metadata_denied', 'network_denied', 'shell_exec_denied',
@@ -59,6 +69,26 @@ ERROR_CATEGORIES = ('Operation not permitted', 'Permission denied',
                     'No such file or directory', 'Read-only file system',
                     'unshare failed', 'write failed')
 
+NAMESPACE_FIELDS = {
+    'uids': 'UID_TRIPLET_MISMATCH',
+    'gids': 'GID_TRIPLET_MISMATCH',
+    'groups': 'SUPPLEMENTARY_GROUPS_NOT_EMPTY',
+    'uid_map': 'UID_MAP_MISMATCH',
+    'gid_map': 'GID_MAP_MISMATCH',
+    'setgroups_denied': 'SETGROUPS_DENIAL_NOT_OBSERVED',
+}
+NAMESPACE_FAILURE_CODES = frozenset(NAMESPACE_FIELDS.values()) | {
+    'CI_OWNER_ID_INVALID', 'IDENTITY_SHAPE_MISMATCH', 'IDENTITY_INVARIANT_UNKNOWN',
+}
+
+
+def bounded_namespace_failures(value):
+    if (type(value) is not list or not 1 <= len(value) <= len(NAMESPACE_FIELDS)
+            or any(type(code) is not str or code not in NAMESPACE_FAILURE_CODES for code in value)
+            or len(set(value)) != len(value)):
+        return []
+    return list(value)
+
 
 def failure_summary(stdout, stderr):
     import json
@@ -81,6 +111,7 @@ def failure_summary(stdout, stderr):
                        'EXEC_FAILED','FILE_NOT_FOUND','MODULE_NOT_FOUND','IMPORT_FAILED','PYTHON_STARTUP_FAILED',
                        'PYTHON_FILE_OPEN_FAILED','MOUNT_FAILED','MOUNT_PROPAGATION_FAILED','FORK_FAILED',
                        'ARGUMENT_INVALID','MAPPING_INVALID','OPTION_UNRECOGNIZED', 'GID_GUARD_ARGUMENTS_INVALID', 'GID_GUARD_BINDING_INVALID', 'GID_GUARD_BINDING_UNSAFE', 'GID_GUARD_CALLER_INVALID', 'GID_GUARD_DENIAL_NOT_PROVEN', 'GID_GUARD_DIRECTORY_UNSAFE', 'GID_GUARD_FAILED', 'GID_GUARD_FINAL_STATE_INVALID', 'GID_GUARD_ID_INVALID', 'GID_GUARD_MAP_STATE_INVALID', 'GID_GUARD_NAMESPACE_INVALID', 'GID_GUARD_OWNER_INVALID', 'GID_GUARD_RESOURCE_INVALID', 'GID_GUARD_SETGROUPS_INVALID', 'GID_GUARD_SHORT_WRITE', 'GID_GUARD_STATE_INVALID', 'GID_GUARD_TARGET_INVALID'}
+    permitted_codes |= {'MAPPING_DEADLINE_INVALID', 'MAPPING_DEADLINE_EXPIRED', 'MAPPING_CHILD_NOT_READY'}
     if type(launcher_codes) is not list:
         launcher_codes = []
     bootstrap_reason = payload.get('bootstrap_reason')
@@ -91,6 +122,10 @@ def failure_summary(stdout, stderr):
         'SOURCE_HEAD_MISMATCH','SOURCE_FILE_UNSAFE','SOURCE_BYTES_MISMATCH','BOOTSTRAP_ROOT_REQUIRED',
         'BOOTSTRAP_CALLER_MISMATCH','TEMPORARY_PATH_INVALID','TEMPORARY_OWNER_MISMATCH',
         'BOOTSTRAP_LOCK_UNSAFE','SUPPLEMENTARY_GROUPS_NOT_EMPTY','BOOTSTRAP_RESULT_INVALID','BOOTSTRAP_ERROR',
+        'MAPPING_ALREADY_PUBLISHED','MAPPING_NAMESPACE_MISMATCH','MAPPING_PROC_READ_INVALID',
+        'MAPPING_SHORT_WRITE','MAPPING_CHILD_NOT_READY','GID_GUARD_DENIAL_NOT_PROVEN',
+        'MAPPING_DEADLINE_EXPIRED','MAPPING_CLEANUP_UNVERIFIED',
+        'GID_GUARD_FINAL_STATE_INVALID','GID_GUARD_MAP_STATE_INVALID','GID_GUARD_SETGROUPS_INVALID',
         'OFFLINE_MAIL_HEAD_INVALID','OFFLINE_MAIL_SOURCE_MODE_INVALID','OFFLINE_MAIL_SOURCE_SIZE_INVALID',
         'OFFLINE_MAIL_SOURCE_BINDING_MISMATCH',
         'RUNTIME_DEPENDENCY_ALREADY_IMPORTED',
@@ -116,6 +151,9 @@ def failure_summary(stdout, stderr):
         'launcher_exit': payload.get('launcher_exit') if type(payload.get('launcher_exit')) is int and -255 <= payload['launcher_exit'] <= 255 else None,
         'bootstrap_reason':bootstrap_reason if type(bootstrap_reason) is str and bootstrap_reason in allowed_reasons else 'UNKNOWN',
         'stage': stage if type(stage) is str and stage in FAILURE_STAGES else 'UNKNOWN',
+        'namespace_continuity': bounded_namespace_continuity(payload.get('namespace_continuity')),
+        'namespace_failures': (bounded_namespace_failures(payload.get('namespace_failures'))
+                               if stage == 'NAMESPACE_IDENTITY' else []),
         'error_type': error if type(error) is str and error in FAILURE_TYPES else 'UNKNOWN',
         'errno': code if type(code) is int else None,
         'stderr_categories': [item for item in ERROR_CATEGORIES if item in safe_stderr],
@@ -183,3 +221,13 @@ def namespace_identity_pass(value, uid, gid):
                 or mapping != [[0, host, 1]]):
             return False
     return fresh_identity_pass({k:value[k] for k in ('uids','gids','groups','setgroups_denied')})
+
+
+def namespace_identity_failures(value, uid, gid):
+    """Report fields rejected by the existing predicate, for diagnostics only."""
+    if type(value) is not dict or set(value) != set(NAMESPACE_FIELDS):
+        return ['IDENTITY_SHAPE_MISMATCH']
+    expected = {'uids': [0, 0, 0], 'gids': [0, 0, 0], 'groups': [],
+                'uid_map': [[0, uid, 1]], 'gid_map': [[0, gid, 1]], 'setgroups_denied': True}
+    return [reason for field, reason in NAMESPACE_FIELDS.items()
+            if not namespace_identity_pass({**expected, field: value[field]}, uid, gid)]
