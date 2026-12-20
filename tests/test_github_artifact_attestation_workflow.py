@@ -29,6 +29,22 @@ def test_governance_export_attestation_workflow_declares_minimal_permissions() -
     assert "packages: write" not in text
 
 
+def test_synthetic_check_cannot_publish_or_unlock_the_operational_job() -> None:
+    workflow_permissions, jobs = _workflow_text().split("\njobs:\n", 1)
+    synthetic, operational = jobs.split("\n  governance-export-attestation:\n", 1)
+    assert "id-token: write" not in workflow_permissions + synthetic
+    assert "attestations: write" not in workflow_permissions + synthetic
+    assert "actions/upload-artifact" not in synthetic
+    assert "actions/attest-build-provenance" not in synthetic
+    assert "github.event_name == 'push'" in synthetic
+    assert "tests/test_tenant_audit_package.py -k test_cli_" in synthetic
+    assert "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'" in operational
+    assert "USBAY_ENV: production" in operational
+    assert "TSA_MODE: external" in operational
+    assert operational.count('--expected-git-commit "${GITHUB_SHA:?workflow source commit missing}"') == 2
+    assert "needs:" not in operational
+
+
 def test_governance_export_package_build_and_verify_are_required_before_attestation() -> None:
     text = _workflow_text()
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import subprocess
@@ -8,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from audit.exporter import (
     AuditExportPackageError,
@@ -21,7 +23,15 @@ from audit.exporter import (
 )
 from audit.immutable_ledger import append_evidence_event, export_evidence_bundle
 from audit.worm_archive import WORMArchive
+from security.deployment_attestation import (
+    DeploymentAttestationError,
+    current_git_commit,
+    sign_release_manifest,
+    verify_release_signature,
+)
+from security.runtime_artifact_provenance import public_key_id
 from security.tenant_context import tenant_hash
+from tests.helpers.release_environment import configure_test_release_environment
 from tests.provenance_helpers import install_runtime_authority
 from tests.test_audit_exporter import isolated_anchor_keys
 from tests.test_worm_evidence_archive import _policy as retention_policy
@@ -682,38 +692,124 @@ def test_mixed_tenant_source_fails_closed(tmp_path: Path, monkeypatch) -> None:
         validate_package_source(source, tenant_id="t1", provenance_authority=authority)
 
 
-def test_cli_build_and_verify_auto_generated_package(tmp_path: Path, monkeypatch) -> None:
-    install_runtime_authority(monkeypatch, tmp_path)
+@pytest.fixture
+def synthetic_export_cli(tmp_path: Path, monkeypatch):
+    configure_test_release_environment(monkeypatch)
+    monkeypatch.delenv("USBAY_DEPLOYMENT_SIGNING_MATERIAL", raising=False)
+    monkeypatch.setenv("TSA_MODE", "mock")
     isolated_anchor_keys(tmp_path, monkeypatch)
+    release = tmp_path / "synthetic_governance_release.json"
+    monkeypatch.setenv("USBAY_GOVERNANCE_RELEASE_PATH", str(release))
+    commit = current_git_commit()
     package = tmp_path / "cli_package"
     source = tmp_path / "cli_source"
 
-    build = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "audit.exporter",
-            "build-tenant-package",
-            "--tenant-id",
-            "t1",
-            "--evidence-bundle-dir",
-            str(source),
-            "--package-path",
-            str(package),
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    verify = subprocess.run(
-        [sys.executable, "-m", "audit.exporter", "verify-tenant-package", str(package)],
-        cwd=Path(__file__).resolve().parents[1],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    def run(*args):
+        return subprocess.run([sys.executable, "-m", *args], cwd=ROOT, text=True, capture_output=True)
 
+    def build():
+        return run(
+            "audit.exporter", "build-tenant-package", "--tenant-id", "t1",
+            "--evidence-bundle-dir", str(source), "--package-path", str(package),
+            "--expected-git-commit", commit,
+        )
+
+    def verify(expected=commit):
+        return run("audit.exporter", "verify-tenant-package", str(package), "--expected-git-commit", expected)
+
+    return run, build, verify, release, package
+
+
+def test_cli_build_and_verify_auto_generated_package(synthetic_export_cli) -> None:
+    run, build_package, verify_package, release, package = synthetic_export_cli
+    prepared = run("security.deployment_attestation", "write-release")
+    assert prepared.returncode == 0, prepared.stderr
+    assert json.loads(prepared.stdout)["release_signature_valid"] is True
+    build = build_package()
     assert build.returncode == 0, build.stderr
+    assert json.loads(build.stdout)["result"] == "PASS"
+    verify = verify_package()
     assert verify.returncode == 0, verify.stderr
     assert json.loads(verify.stdout)["result"] == "PASS"
+
+    # A separately pinned verifier must reject a different workflow commit.
+    wrong_source = verify_package("1" * 40)
+    assert wrong_source.returncode == 1
+    assert wrong_source.stderr.rstrip().endswith("DeploymentAttestationError: git_commit_mismatch")
+    offline = run("audit.exporter", "verify-tenant-package", str(package))
+    assert offline.returncode == 0, offline.stderr
+    assert json.loads(offline.stdout)["result"] == "PASS"
+
+    # Replace the pinned release with a different, genuinely signed release for
+    # the same tenant and commit. The pre-existing package belongs to the first.
+    substitution = json.loads(release.read_text(encoding="utf-8"))
+    substitution["release_id"] = "synthetic-replacement"
+    substitution["release_signature"] = sign_release_manifest(substitution)
+    release.write_text(json.dumps(substitution), encoding="utf-8")
+    substituted = verify_package()
+    assert substituted.returncode == 1, substituted.stderr
+    assert "runtime_provenance_authority_mismatch" in json.loads(substituted.stdout)["failed_control_ids"]
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("missing", "release_manifest_missing"),
+    ("malformed", "release_manifest_malformed"),
+    ("symlink", "release_manifest_substituted"),
+    ("substituted_commit", "git_commit_mismatch"),
+    ("unauthorized_signer", "release_signature_invalid"),
+    ("other_tenant", "tenant_deployment_provenance_mismatch"),
+])
+def test_cli_build_rejects_bad_release(synthetic_export_cli, fault, reason) -> None:
+    run, build, _, release, package = synthetic_export_cli
+    if fault != "missing":
+        prepared = run("security.deployment_attestation", "write-release")
+        assert prepared.returncode == 0, prepared.stderr
+        manifest = json.loads(release.read_text(encoding="utf-8"))
+        if fault == "malformed":
+            release.write_text("{", encoding="utf-8")
+        elif fault == "symlink":
+            target = release.with_name("substitute.json")
+            release.rename(target)
+            release.symlink_to(target)
+        else:
+            if fault == "substituted_commit":
+                manifest["git_commit"] = "1" * 40
+            elif fault == "other_tenant":
+                manifest["tenant_id"] = "t2"
+            material = "untrusted-synthetic-issuer" if fault == "unauthorized_signer" else None
+            manifest["release_signature"] = sign_release_manifest(manifest, material)
+            release.write_text(json.dumps(manifest), encoding="utf-8")
+    before = release.read_bytes() if release.exists() else None
+    rejected = build()
+    assert rejected.returncode == 1, rejected.stderr
+    assert rejected.stderr.rstrip().endswith(f"DeploymentAttestationError: {reason}")
+    assert not package.exists()
+    if fault == "symlink":
+        assert release.is_symlink()
+    assert (release.read_bytes() if release.exists() else None) == before
+
+
+def test_cli_synthetic_release_is_denied_in_production(synthetic_export_cli, monkeypatch) -> None:
+    run, build, _, release, package = synthetic_export_cli
+    prepared = run("security.deployment_attestation", "write-release")
+    assert prepared.returncode == 0, prepared.stderr
+    monkeypatch.setenv("USBAY_ENV", "production")
+    monkeypatch.delenv("USBAY_ENVIRONMENT", raising=False)
+    operational_verification = run("audit.exporter", "verify-tenant-package", str(package))
+    assert operational_verification.returncode == 1
+    assert operational_verification.stderr.rstrip().endswith("ExportInputError: EXPORT_TSA_CRYPTOGRAPHIC_VERIFIER_UNAVAILABLE")
+    rejected = build()
+    assert rejected.returncode == 1, rejected.stderr
+    assert rejected.stderr.rstrip().endswith("DeploymentAttestationError: runtime_artifact_producer_trust_unavailable")
+    assert not package.exists()
+    public = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    monkeypatch.setenv("USBAY_RUNTIME_ARTIFACT_PRODUCER_PUBLIC_KEY", base64.b64encode(public).decode("ascii"))
+    monkeypatch.setenv("USBAY_RUNTIME_ARTIFACT_PRODUCER_KEY_ID", public_key_id(public))
+    monkeypatch.setenv("USBAY_RUNTIME_ARTIFACT_PRODUCER_SCOPE", "test")
+    rejected = build()
+    assert rejected.returncode == 1, rejected.stderr
+    assert rejected.stderr.rstrip().endswith("DeploymentAttestationError: runtime_artifact_test_producer_denied")
+    assert not package.exists()
+    monkeypatch.setenv("USBAY_DEPLOYMENT_SIGNING_MATERIAL", "usbay-local-deployment-signing-material-v1")
+    with pytest.raises(DeploymentAttestationError, match="^development_signing_material_denied$"):
+        verify_release_signature(json.loads(release.read_text(encoding="utf-8")))

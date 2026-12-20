@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from audit.anchor import sign_event, timestamp_event, verify_event
+from audit.export_input_contract import require_operational_timestamp_verifier
 from audit.immutable_ledger import append_evidence_event, export_evidence_bundle
 from audit.keys import DEFAULT_KEY_VERSION, get_signing_key, resolve_public_key
 from audit.worm_archive import DEFAULT_MANIFEST_NAME, DEFAULT_RETENTION_POLICY_PATH, WORMArchive
@@ -20,6 +21,7 @@ from scripts.verify_evidence_bundle import verify_bundle
 from security.deployment_attestation import (
     RuntimeProvenanceAuthority,
     assert_runtime_provenance_authority,
+    environment_mode,
     resolve_runtime_provenance_authority,
     validate_release_manifest,
     verify_release_signature,
@@ -893,11 +895,17 @@ def _main(argv: list[str] | None = None) -> int:
     build.add_argument("--evidence-bundle-dir", type=Path, default=DEFAULT_TENANT_PACKAGE_SOURCE_DIR)
     build.add_argument("--worm-manifest", type=Path)
     build.add_argument("--package-path", type=Path, default=DEFAULT_TENANT_PACKAGE_DIR)
+    build.add_argument("--expected-git-commit")
     verify = subparsers.add_parser("verify-tenant-package")
     verify.add_argument("package_path", type=Path)
+    verify.add_argument("--expected-git-commit")
     args = parser.parse_args(argv)
+    authority = None
+    if args.command == "build-tenant-package" or args.expected_git_commit is not None:
+        authority = resolve_runtime_provenance_authority(expected_git_commit=args.expected_git_commit)
+    if environment_mode() == "production":
+        require_operational_timestamp_verifier()
     if args.command == "build-tenant-package":
-        authority = resolve_runtime_provenance_authority()
         manifest = build_tenant_package(
             tenant_id=args.tenant_id,
             package_path=args.package_path,
@@ -907,7 +915,7 @@ def _main(argv: list[str] | None = None) -> int:
         )
         print(evidence_canonical_json({"result": "PASS", "package_hash": manifest["package_hash"], "package_path": str(args.package_path)}))
         return 0
-    report = verify_tenant_package(args.package_path)
+    report = verify_tenant_package(args.package_path, provenance_authority=authority)
     print(evidence_canonical_json(report))
     return 0 if report["result"] == "PASS" else 1
 
