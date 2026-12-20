@@ -23,6 +23,9 @@ def _approval_decision_report(evidence: dict) -> dict[str, object]:
         report["http_status"] = evidence["http_status"]
     if "http_diagnostic" in evidence:
         report["http_diagnostic"] = evidence["http_diagnostic"]
+        # The assertion repr may be shortened by pytest. Captured stdout keeps
+        # the complete bounded record in the failed test's output.
+        print("USBAY_GITHUB_POLICY_HTTP_DIAGNOSTIC " + json.dumps(report, sort_keys=True))
     return report
 
 
@@ -153,3 +156,23 @@ def test_placeholders_cannot_authorize_adoption(tmp_path: Path) -> None:
     evidence = verify_policy_approvals(root=root)
     assert evidence["decision"] == "FAIL_CLOSED"
     assert evidence["reason"] == "GITHUB_ACTIONS_POLICY_PLACEHOLDERS_NOT_ADOPTION"
+
+
+def test_http_diagnostic_stdout_retains_untruncated_stage(capsys):
+    record = {
+        "decision": "FAIL_CLOSED",
+        "reason": "GITHUB_POLICY_ADOPTION_SOURCE_HTTP_ERROR",
+        "http_status": 403,
+        "http_diagnostic": {
+            "step": "OWNER_COMMENTS_RECHECK",
+            "classification": "RATE_LIMIT_INDICATED",
+            "rate_limit_remaining": 0,
+            "request_id": "ABCD:EF01:CDEF:1234",
+        },
+        "raw": "PRIVATE_CANARY",
+    }
+    wanted = _approval_decision_report(record)
+    line = capsys.readouterr().out.removeprefix("USBAY_GITHUB_POLICY_HTTP_DIAGNOSTIC ")
+    assert json.loads(line) == wanted
+    assert wanted["http_diagnostic"]["step"] == "OWNER_COMMENTS_RECHECK"
+    assert "PRIVATE_CANARY" not in line

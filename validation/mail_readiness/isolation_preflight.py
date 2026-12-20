@@ -327,6 +327,7 @@ def main():
             if not supported_unshare_version(version):
                 raise RuntimeError('UNSHARE_VERSION_UNSUPPORTED')
             report['unshare_version'] = version.strip().rsplit(' ', 1)[1]
+            report['mapping_method'] = 'parent_verified_uid_then_setgroups_deny_then_gid'
             report['namespace_mapping'] = {'host_uid':owner_uid, 'host_gid':owner_gid, 'inner_uid':0, 'inner_gid':0, 'count':1}
             report['mapping_helpers_present'] = {'uid':shutil.which('newuidmap', path='/usr/bin:/bin') is not None, 'gid':shutil.which('newgidmap', path='/usr/bin:/bin') is not None}
         with tempfile.TemporaryDirectory(prefix='usbay-synthetic-preflight-') as name:
