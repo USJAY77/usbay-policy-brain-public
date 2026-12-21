@@ -85,6 +85,16 @@ jobs:
           python3 -c "import utils.secret_provider; print('utils.secret_provider OK')"
           python3 -c "import runtime.command_model; print('runtime.command_model OK')"
 
+      - name: Run exact-head Dependabot merge-binding tests
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 scripts/run_bounded_validation.py \
+            --lane fast_pr \
+            --timeout-seconds 120 \
+            --evidence-output evidence/exact-head-merge-binding-validation.json \
+            -- python3 -m pytest -vv tests/test_governed_dependabot_pr_automation.py
+
       - name: Collect PR critical governance tests
         run: |
           export PYTHONPATH=$(pwd)
