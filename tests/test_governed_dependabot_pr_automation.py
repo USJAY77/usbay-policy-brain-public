@@ -283,10 +283,61 @@ def test_successful_merge_path_emits_audit_comment_and_branch_delete(monkeypatch
 
     monkeypatch.setattr("scripts.governed_dependabot_pr_automation._run_gh", fake_run_gh)
 
-    approve_comment_merge_and_delete(77, dry_run=False)
+    approve_comment_merge_and_delete(77, expected_head_sha="a" * 40, dry_run=False)
 
     assert calls[0] == ["pr", "comment", "77", "--body", AUDIT_COMMENT]
-    assert calls[1] == ["pr", "merge", "77", "--squash", "--delete-branch"]
+    assert calls[1] == ["pr", "merge", "77", "--squash", "--delete-branch", "--match-head-commit", "a" * 40]
+
+
+def test_merge_refuses_invalid_head_before_any_provider_call(monkeypatch) -> None:
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unexpected provider call")
+
+    monkeypatch.setattr("scripts.governed_dependabot_pr_automation._run_gh", forbidden)
+    for head in ("", "a" * 39, "g" * 40):
+        for dry_run in (False, True):
+            try:
+                approve_comment_merge_and_delete(77, expected_head_sha=head, dry_run=dry_run)
+            except SystemExit as exc:
+                assert str(exc) == HEAD_SHA_MISMATCH
+            else:
+                raise AssertionError("invalid head accepted")
+
+
+def test_merge_head_conflict_is_not_retried(monkeypatch) -> None:
+    calls = []
+
+    def fake_run_gh(args, *, input_text=None):
+        calls.append(args)
+        if args[:2] == ["pr", "merge"]:
+            raise SystemExit("GITHUB_COMMAND_FAILED:HEAD_MISMATCH")
+        return ""
+
+    monkeypatch.setattr("scripts.governed_dependabot_pr_automation._run_gh", fake_run_gh)
+    try:
+        approve_comment_merge_and_delete(77, expected_head_sha="a" * 40, dry_run=False)
+    except SystemExit as exc:
+        assert str(exc) == "GITHUB_COMMAND_FAILED:HEAD_MISMATCH"
+    else:
+        raise AssertionError("head conflict accepted")
+    assert len(calls) == 2
+    assert calls[1][-2:] == ["--match-head-commit", "a" * 40]
+
+
+def test_main_passes_resolved_head_to_merge(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr("scripts.governed_dependabot_pr_automation.load_pr_from_github", lambda _: _pr())
+    monkeypatch.setattr("scripts.governed_dependabot_pr_automation._run_gh", lambda args, **kwargs: calls.append(args) or "")
+    assert main(["--pr", "77", "--merge"]) == 0
+    assert calls[-1] == ["pr", "merge", "77", "--squash", "--delete-branch", "--match-head-commit", "a" * 40]
+
+
+def test_head_bound_dry_run_calls_no_provider(monkeypatch) -> None:
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unexpected provider call")
+
+    monkeypatch.setattr("scripts.governed_dependabot_pr_automation._run_gh", forbidden)
+    approve_comment_merge_and_delete(77, expected_head_sha="a" * 40, dry_run=True)
 
 
 def test_blocked_path_reports_missing_governance_label_deterministically(monkeypatch) -> None:

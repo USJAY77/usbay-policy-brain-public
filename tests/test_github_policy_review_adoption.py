@@ -4,6 +4,8 @@ import copy
 import base64
 import hashlib
 import json
+from email.message import Message
+from urllib.error import HTTPError
 
 import pytest
 
@@ -152,6 +154,138 @@ def test_api_failure_is_not_offline_approval():
     result = verify_github_adoption(record, MANIFEST, POLICY, HEAD, get=unavailable)
     assert result["decision"] == "FAIL_CLOSED"
     assert result["policy_adopted"] is False
+
+
+@pytest.mark.parametrize(
+    ("status", "remaining", "classification"),
+    (
+        (403, "0", "RATE_LIMIT_INDICATED"),
+        (403, "5", "FORBIDDEN_UNCLASSIFIED"),
+        (403, None, "FORBIDDEN_UNCLASSIFIED"),
+        (429, None, "RATE_LIMIT_INDICATED"),
+        (401, None, "AUTHENTICATION_REJECTED"),
+        (404, None, "EVIDENCE_UNAVAILABLE"),
+        (410, None, "EVIDENCE_UNAVAILABLE"),
+        (503, None, "HTTP_ERROR_UNCLASSIFIED"),
+    ),
+)
+def test_http_status_is_classified_without_adopting_policy(status, remaining, classification):
+    record, _, _ = fixture()
+    headers = Message()
+    headers["X-GitHub-Request-Id"] = "ABCD:EF01:2233:4455:6677"
+    headers["X-RateLimit-Limit"] = "60"
+    headers["X-RateLimit-Reset"] = "1770000000"
+    headers["X-RateLimit-Used"] = "55"
+    headers["Retry-After"] = "120"
+    if remaining is not None:
+        headers["X-RateLimit-Remaining"] = remaining
+
+    def unavailable(path):
+        raise HTTPError("https://synthetic.invalid/path?secret=hidden", status, "not logged", headers, None)
+
+    result = verify_github_adoption(record, MANIFEST, POLICY, HEAD, get=unavailable)
+    diagnostic = {
+        "step": "PR_INITIAL",
+        "classification": classification,
+        "request_id": "ABCD:EF01:2233:4455:6677",
+        "rate_limit_limit": 60,
+        "rate_limit_used": 55,
+        "rate_limit_reset_epoch": 1770000000,
+        "retry_after_seconds": 120,
+    }
+    if remaining is not None:
+        diagnostic["rate_limit_remaining"] = int(remaining)
+    assert result == {
+        "decision": "FAIL_CLOSED",
+        "reason": "GITHUB_POLICY_ADOPTION_SOURCE_HTTP_ERROR",
+        "fail_closed": True,
+        "silent_pass": False,
+        "policy_adopted": False,
+        "production_signatures": False,
+        "merge_authorized": False,
+        "http_status": status,
+        "http_diagnostic": diagnostic,
+    }
+
+
+class _IntLikeStatus(int):
+    pass
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        pytest.param(None, id="none"),
+        pytest.param(True, id="bool"),
+        pytest.param(403.0, id="float"),
+        pytest.param("403", id="numeric-string"),
+        pytest.param("synthetic-nonpublic-value", id="arbitrary-string"),
+        pytest.param([], id="unhashable"),
+        pytest.param(_IntLikeStatus(403), id="int-subclass"),
+        pytest.param(99, id="below-http-range"),
+        pytest.param(600, id="above-http-range"),
+    ],
+)
+def test_malformed_injected_http_status_fails_closed_without_raw_diagnostic(status):
+    record, _, _ = fixture()
+
+    class UnreadableHeaders:
+        def get(self, name):
+            raise AssertionError("MALFORMED_STATUS_HEADERS_WERE_READ")
+
+    def get(path):
+        raise HTTPError("https://synthetic.invalid/path", status, "not logged", UnreadableHeaders(), None)
+
+    assert verify_github_adoption(record, MANIFEST, POLICY, HEAD, get=get) == {
+        "decision": "FAIL_CLOSED",
+        "reason": "GITHUB_POLICY_ADOPTION_SOURCE_HTTP_ERROR",
+        "fail_closed": True,
+        "silent_pass": False,
+        "policy_adopted": False,
+        "production_signatures": False,
+        "merge_authorized": False,
+        "http_diagnostic": {"step": "PR_INITIAL", "classification": "HTTP_STATUS_INVALID"},
+    }
+
+
+@pytest.mark.parametrize("status", [100, 599])
+def test_injected_http_status_range_endpoints_remain_fail_closed(status):
+    record, _, _ = fixture()
+
+    def get(path):
+        raise HTTPError("https://synthetic.invalid/path", status, "not logged", None, None)
+
+    result = verify_github_adoption(record, MANIFEST, POLICY, HEAD, get=get)
+    assert result["decision"] == "FAIL_CLOSED"
+    assert result["policy_adopted"] is False
+    assert result["http_status"] == status
+    assert result["http_diagnostic"] == {
+        "step": "PR_INITIAL", "classification": "HTTP_ERROR_UNCLASSIFIED",
+    }
+
+
+def test_http_error_during_review_recheck_reports_bounded_fields_only():
+    record, responses, _ = fixture()
+    calls = []
+
+    def get(path):
+        calls.append(path)
+        if path.startswith("pulls/410/reviews?") and calls.count(path) == 2:
+            headers = Message()
+            headers["X-GitHub-Request-Id"] = "not-a-public-request-id"
+            headers["X-RateLimit-Remaining"] = "9" * 50
+            headers["Retry-After"] = "untrusted response text"
+            headers["Authorization"] = "synthetic-secret"
+            raise HTTPError("https://synthetic.invalid/reviews", 403, "synthetic response", headers, None)
+        return copy.deepcopy(responses[path])
+
+    result = verify_github_adoption(record, MANIFEST, POLICY, HEAD, get=get)
+    assert result["decision"] == "FAIL_CLOSED"
+    assert result["http_diagnostic"] == {
+        "step": "REVIEWS_RECHECK", "classification": "FORBIDDEN_UNCLASSIFIED",
+    }
+    assert calls.count("pulls/410") == 1
+    assert len([path for path in calls if path.startswith("pulls/410/reviews?")]) == 2
 
 
 def test_changed_head_during_read_fails_closed():
