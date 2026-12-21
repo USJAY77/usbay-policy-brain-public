@@ -1048,13 +1048,15 @@ def _attach_label_audit(audit: dict[str, Any], label_audit: dict[str, Any]) -> d
     return updated
 
 
-def approve_comment_merge_and_delete(pr_number: int, *, dry_run: bool) -> None:
+def approve_comment_merge_and_delete(pr_number: int, *, expected_head_sha: str, dry_run: bool) -> None:
+    if not _valid_sha(expected_head_sha):
+        raise SystemExit(HEAD_SHA_MISMATCH)
     if dry_run:
         print(AUDIT_COMMENT)
         print(f"DRY_RUN_MERGE_PR={pr_number}")
         return
     _run_gh(["pr", "comment", str(pr_number), "--body", AUDIT_COMMENT])
-    _run_gh(["pr", "merge", str(pr_number), "--squash", "--delete-branch"])
+    _run_gh(["pr", "merge", str(pr_number), "--squash", "--delete-branch", "--match-head-commit", expected_head_sha])
 
 
 def load_lineage_diagnostics(path: Path | None) -> dict[str, Any] | None:
@@ -1127,7 +1129,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"DEPENDABOT_GOVERNED_AUTOMERGE_AUDIT_HASH={updated_audit['audit_hash']}")
         return 1
     if args.merge:
-        approve_comment_merge_and_delete(pr.number, dry_run=args.dry_run)
+        approve_comment_merge_and_delete(pr.number, expected_head_sha=pr.head_sha, dry_run=args.dry_run)
     else:
         print("DEPENDABOT_GOVERNED_AUTOMERGE_MERGE_SKIPPED=true")
     return 0
